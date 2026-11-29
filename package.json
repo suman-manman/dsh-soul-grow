@@ -1,6 +1,6 @@
 {
   "name": "dsh-soul-grow",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "type": "module",
   "description": "会随对话记忆慢慢形成人格的 DSH 插件：记忆不调模型、纯确定性打分、记忆可存成文件直接搜索",
   "exports": {
@@ -42,5 +42,13 @@
     "persona",
     "memory",
     "cordis"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/suman-manman/dsh-soul-grow.git"
+  },
+  "homepage": "https://github.com/suman-manman/dsh-soul-grow#readme",
+  "bugs": {
+    "url": "https://github.com/suman-manman/dsh-soul-grow/issues"
+  }
 }

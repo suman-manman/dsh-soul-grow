@@ -2,7 +2,9 @@
 
 DSH 人格与记忆插件。记忆的写入、打分、召回、淘汰全部本地计算，不额外调用模型。
 
-npm：`dsh-soul-grow` ｜ 版本 2.2.3 ｜ MIT ｜ 零第三方依赖
+npm：`dsh-soul-grow` ｜ 版本 2.2.4 ｜ MIT ｜ 零第三方依赖
+
+仓库：https://github.com/suman-manman/dsh-soul-grow
 
 ## 作用
 
