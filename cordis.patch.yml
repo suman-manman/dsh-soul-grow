@@ -1,0 +1,5 @@
+- insert:
+    - id: soul-grow
+      name: 'dsh-soul-grow'
+      config:
+        seed: ''

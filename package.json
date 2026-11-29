@@ -1,0 +1,46 @@
+{
+  "name": "dsh-soul-grow",
+  "version": "2.2.3",
+  "type": "module",
+  "description": "会随对话记忆慢慢形成人格的 DSH 插件：记忆不调模型、纯确定性打分、记忆可存成文件直接搜索",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  },
+  "files": [
+    "index.js",
+    "memory-files.js",
+    "store.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.png",
+    "LICENSE",
+    "README.md",
+    "设置说明.md",
+    "CHANGELOG.md",
+    "INSTALL.md",
+    "state.schema.md",
+    "selftest.mjs"
+  ],
+  "license": "MIT",
+  "author": "soul-grow contributors",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "persona",
+    "memory",
+    "cordis"
+  ]
+}
