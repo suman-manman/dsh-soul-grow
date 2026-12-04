@@ -1,6 +1,6 @@
 // Unit test for dsh-soul-grow v2: migration, memory engine, decay, bias, autonomy, API, storage.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { apply } from './index.js'
@@ -13,6 +13,7 @@ const LOGS = DIR + '/.test-logs'
 const EXT = DIR + '/.test-ext'
 const PACK = DIR + '/.test-pack.dshpersona'
 const LIB = DIR + '/.test-lib'
+const LIB2 = DIR + '/.test-lib2'
 
 let pass = 0
 let fail = 0
@@ -24,6 +25,37 @@ const check = (name, cond, detail = '') => {
     fail++
     console.log('FAIL', name, detail)
   }
+}
+
+/** 从快照里取某个记忆文件夹的库根目录（库目录名是可读名，不是 folderId） */
+const libRootOf = (snap, folderId) => {
+  const list = (snap && snap.library && snap.library.libraries) || []
+  const hit = list.find((x) => x.folderId === folderId)
+  return (hit && hit.root) || join(LIB, folderId)
+}
+
+/** 递归找 .md；folderName 给定时只收「所在目录名等于它」的文件（notes / .deleted） */
+const mdUnder = (root, folderName) => {
+  const out = []
+  const visit = (d) => {
+    let es = []
+    try {
+      es = readdirSync(d, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of es) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) {
+        if (!e.name.startsWith('.legacy')) visit(p) // 归档目录不算进当前库
+      } else if (e.name.endsWith('.md')) {
+        const parent = p.split(/[\\/]/).slice(-2)[0]
+        if (!folderName || parent === folderName) out.push(p)
+      }
+    }
+  }
+  visit(root)
+  return out
 }
 
 function boot(file = STATE, config = {}) {
@@ -93,6 +125,31 @@ const reset = () => {
   if (existsSync(EXT)) rmSync(EXT, { recursive: true, force: true })
   if (existsSync(PACK)) rmSync(PACK)
   if (existsSync(LIB)) rmSync(LIB, { recursive: true, force: true })
+  if (existsSync(LIB2)) rmSync(LIB2, { recursive: true, force: true })
+  const HOME_T = DIR + '/.test-home'
+  if (existsSync(HOME_T)) rmSync(HOME_T, { recursive: true, force: true })
+  const BK_T = DIR + '/.test-backup'
+  if (existsSync(BK_T)) rmSync(BK_T, { recursive: true, force: true })
+  // 搬家时改名的旧库备份（.test-lib.old-*）也一并清掉
+  try {
+    for (const name of readdirSync(DIR)) {
+      if (name.startsWith('.test-lib.old-')) rmSync(join(DIR, name), { recursive: true, force: true })
+    }
+  } catch {}
+}
+
+// ---------- A0. 全新安装的默认值（用户端首装体验）----------
+{
+  reset()
+  const s0 = boot(STATE, { seed: '' })
+  const snap0 = await s0.post({ action: 'limits', limits: {} })
+  check(
+    '全新安装：默认种子是中性助手（不是私人角色卡）',
+    snap0.persona.seed.includes('可靠') && !snap0.persona.seed.includes('女仆'),
+    String(snap0.persona.seed).slice(0, 30),
+  )
+  check('全新安装：默认 JSON 模式，不擅自建库', snap0.library.mode === 'json')
+  check('全新安装：记忆为空', snap0.alive === 0)
 }
 
 // ---------- A. v1 → v2 migration ----------
@@ -275,6 +332,12 @@ check('审计日志已写入', logFiles.length > 0, JSON.stringify(logFiles))
 const logText = logFiles.length ? readFileSync(join(LOGS, logFiles[0]), 'utf8') : ''
 check('审计含 action', logText.includes('"action":"add"'))
 check('审计含 target', logText.includes('"target"'))
+const humanFiles = existsSync(LOGS) ? readdirSync(LOGS).filter((f) => f.startsWith('纯文本-')) : []
+check('纯文本日志已写入', humanFiles.length > 0, JSON.stringify(humanFiles))
+const humanText = humanFiles.length ? readFileSync(join(LOGS, humanFiles[0]), 'utf8') : ''
+check('纯文本日志是人话', humanText.includes('新增记忆'), humanText.split('\n')[0] || '')
+check('纯文本日志带时间', /^\ufeff?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s{2}我/.test(humanText), JSON.stringify(humanText.slice(0, 40)))
+check('纯文本日志不进 jsonl 体积', humanText.length > 0 && logText.length > 0)
 
 const extBoot = boot(STATE, { externalDir: EXT })
 await extBoot.post({ action: 'add', note: '外部镜像目标', type: 'fact', importance: 2 })
@@ -412,7 +475,10 @@ const sm = boot()
 await sm.note({ note: '文件模式的第一条记忆', type: 'fact', importance: 3 })
 const switched = await sm.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
 check('切到文件模式', switched.ok === true && switched.library.mode === 'files', JSON.stringify(switched.library))
-const notesDir = join(LIB, 'notes')
+const libFid = switched.folders[0].id
+const libRootM = libRootOf(switched, libFid)
+check('一库一文件夹：库目录用可读名字', existsSync(join(libRootM, 'notes')) && !/^f[0-9a-z]{1,8}$/.test(libRootM.split(/[\\\\/]/).pop()), libRootM)
+const notesDir = join(libRootM, 'notes')
 const mdFiles = existsSync(notesDir) ? readdirSync(notesDir).filter((f) => f.endsWith('.md')) : []
 check('每条记忆一个文件', mdFiles.length === 1, JSON.stringify(mdFiles))
 const rawState = readFileSync(STATE, 'utf8')
@@ -422,7 +488,7 @@ check('搜索命中关键词', hit.ok && hit.hits.length === 1, JSON.stringify(h
 const hitById = await sm.get('/soul-grow/api/search?q=' + encodeURIComponent(mdFiles[0].replace('.md', '')))
 check('搜索命中编号', hitById.ok && hitById.hits.length === 1)
 const del = await sm.post({ action: 'delete', id: mdFiles[0].replace('.md', '') })
-const trashFiles = existsSync(join(LIB, '.deleted')) ? readdirSync(join(LIB, '.deleted')) : []
+const trashFiles = existsSync(join(libRootM, '.deleted')) ? readdirSync(join(libRootM, '.deleted')) : []
 check('删除后文件进回收站', trashFiles.length === 1, JSON.stringify(trashFiles))
 const back = await sm.post({ action: 'restore', id: mdFiles[0].replace('.md', '') })
 const backFiles = readdirSync(notesDir).filter((f) => f.endsWith('.md'))
@@ -460,8 +526,8 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   reset()
   const so = boot()
   await so.post({ action: 'add', note: '复活测试甲 ' + Math.random().toString(36).slice(2, 8), type: 'fact', importance: 3 })
-  await so.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
-  const notesPath = join(LIB, 'notes')
+  const oMode = await so.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const notesPath = join(libRootOf(oMode, oMode.folders[0].id), 'notes')
   const before = readdirSync(notesPath).filter((f) => f.endsWith('.md'))
   check('文件模式：先有 1 个文件', before.length === 1, String(before.length))
   const delId = before[0].replace('.md', '')
@@ -478,10 +544,10 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   for (let i = 0; i < 3; i++) {
     await so2.post({ action: 'add', note: '淘汰测试 ' + i + ' ' + Math.random().toString(36).slice(2, 8), type: 'fact', importance: 3 })
   }
-  await so2.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const oMode2 = await so2.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
   const afterTrim = await so2.post({ action: 'files.rebuild' })
   check('淘汰后重建不复活', afterTrim.alive <= 2, String(afterTrim.alive))
-  check('淘汰后文件数与内存一致', readdirSync(join(LIB, 'notes')).filter((f) => f.endsWith('.md')).length === afterTrim.alive, String(afterTrim.alive))
+  check('淘汰后文件数与内存一致', mdUnder(LIB, 'notes').length === afterTrim.alive, String(afterTrim.alive))
 }
 
 // ---------- P. 配置镜像目录守卫 ----------
@@ -500,5 +566,319 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   const okDir = await sp.post({ action: 'storage', externalDir: EXT })
   check('正常的独立目录可以设置', okDir.ok !== false && okDir.storage && okDir.storage.externalDir === EXT)
 }
+// ---------- Q. 记忆库搬家 ----------
+{
+  reset()
+  const rnd = () => Math.random().toString(36).slice(2, 8)
+  const sq = boot()
+  await sq.post({ action: 'add', note: '搬家测试甲 ' + rnd(), type: 'fact', importance: 3 })
+  await sq.post({ action: 'add', note: '搬家测试乙 ' + rnd(), type: 'preference', importance: 4 })
+  const qMode = await sq.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const qFid = qMode.folders[0].id
+  const beforeCount = mdUnder(LIB, 'notes').length
+
+  const same = await sq.post({ action: 'files.migrate', targetDir: LIB })
+  check('搬家：拒绝原地', same.ok === false && same.reason === 'same-dir', JSON.stringify(same).slice(0, 100))
+  const nested = await sq.post({ action: 'files.migrate', targetDir: join(LIB, 'sub') })
+  check('搬家：拒绝目标在库内部', nested.ok === false && nested.reason === 'nested', JSON.stringify(nested).slice(0, 100))
+  const rel = await sq.post({ action: 'files.migrate', targetDir: 'relative-dir' })
+  check('搬家：拒绝相对路径', rel.ok === false && rel.reason === 'relative')
+  mkdirSync(LIB2, { recursive: true })
+  writeFileSync(join(LIB2, 'someone.txt'), 'not mine')
+  const notEmpty = await sq.post({ action: 'files.migrate', targetDir: LIB2 })
+  check('搬家：拒绝非空目标', notEmpty.ok === false && notEmpty.reason === 'not-empty', JSON.stringify(notEmpty).slice(0, 100))
+  check('搬家：拒绝后原库没被动', mdUnder(LIB, 'notes').length === beforeCount)
+  rmSync(LIB2, { recursive: true, force: true })
+
+  const moved = await sq.post({ action: 'files.migrate', targetDir: LIB2 })
+  check('搬家：迁移成功', moved.ok === true && moved.library.root === resolve(LIB2), JSON.stringify(moved.library || moved).slice(0, 140))
+  check('搬家：目标条数一致', mdUnder(LIB2, 'notes').length === beforeCount, String(beforeCount))
+  check('搬家：旧目录改名保留', !!(moved.migration && moved.migration.keptAt) && existsSync(moved.migration.keptAt))
+  check('搬家：原库位置已不在', !existsSync(LIB))
+  check('搬家：召回仍能读到', sq.sections[0].text({}).includes('搬家测试甲'))
+
+  const sq2 = boot()
+  const re = await sq2.post({ action: 'limits', limits: {} })
+  check('搬家：重启后从新库读回', re.alive === beforeCount && sq2.sections[0].text({}).includes('搬家测试甲'), String(re.alive))
+  const again = await sq2.post({ action: 'files.migrate', targetDir: join(LIB2, 'inside') })
+  check('搬家：换库后仍守卫库内', again.ok === false && again.reason === 'nested', JSON.stringify(again).slice(0, 100))
+
+  reset() // 收尾：别把搬家出来的旧库备份留在测试目录里
+}
+
+// ---------- R. 一库一文件夹：单智能体 / 智能体组 ----------
+{
+  reset()
+  const rnd = () => Math.random().toString(36).slice(2, 8)
+  const sr = boot()
+  const base = await sr.post({ action: 'limits', limits: {} })
+  const fidA = base.folders[0].id
+  await sr.post({ action: 'add', note: '甲的库 ' + rnd(), type: 'fact', importance: 3 })
+
+  const madeB = await sr.post({ action: 'soul.create', name: '乙' })
+  const soulB = madeB.souls.find((s) => s.name === '乙')
+  await sr.post({ action: 'soul.select', id: soulB.id })
+  await sr.post({ action: 'add', note: '乙的库 ' + rnd(), type: 'fact', importance: 3 })
+
+  // 丙 与 乙 同组（同一个记忆文件夹 = 同一个库）
+  const madeC = await sr.post({ action: 'soul.create', name: '丙', folderId: soulB.folderId })
+  const soulC = madeC.souls.find((s) => s.name === '丙')
+  await sr.post({ action: 'soul.select', id: soulC.id })
+  await sr.post({ action: 'add', note: '丙的库 ' + rnd(), type: 'fact', importance: 3 })
+
+  const rm = await sr.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  check('一库一文件夹：每个记忆文件夹一个库目录', (rm.library.libraries || []).length === 2, JSON.stringify((rm.library.libraries || []).map((x) => x.root)))
+  const libA = libRootOf(rm, fidA)
+const libB = libRootOf(rm, soulB.folderId)
+check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes')) && existsSync(join(libA, 'notes')), JSON.stringify(readdirSync(LIB)))
+  check('一库一文件夹：甲库 1 条', mdUnder(libA, 'notes').length === 1, String(mdUnder(libA, 'notes').length))
+  check('一库一文件夹：组库 2 条', mdUnder(libB, 'notes').length === 2, String(mdUnder(libB, 'notes').length))
+  check('一库一文件夹：三个库文件总数为 3', mdUnder(LIB, 'notes').length === 3, String(mdUnder(LIB, 'notes').length))
+  check('一库一文件夹：当前智能体只读到自己的 2 条', rm.alive === 2, String(rm.alive))
+
+  const hits = await sr.get('/soul-grow/api/search?q=' + encodeURIComponent('乙的库'))
+  check('搜索跨库命中', hits.ok && hits.hits.length === 1, JSON.stringify(hits).slice(0, 120))
+  check('搜索命中带库名', !!(hits.hits[0] && hits.hits[0].folderName), JSON.stringify(hits.hits[0] || {}))
+
+  const sr2 = boot()
+  const snapR = await sr2.post({ action: 'limits', limits: {} })
+  check('一库一文件夹：重启后当前库 2 条', snapR.alive === 2, String(snapR.alive))
+  check('一库一文件夹：重启后另一库还在', mdUnder(libA, 'notes').length === 1, String(mdUnder(libA, 'notes').length))
+  reset()
+}
+
+// ---------- S. 旧版单库自动拆分 ----------
+{
+  reset()
+  const s1 = boot()
+  await s1.post({ action: 'add', note: '旧库甲 ' + Math.random().toString(36).slice(2, 8), type: 'fact', importance: 3 })
+  await s1.post({ action: 'add', note: '旧库乙 ' + Math.random().toString(36).slice(2, 8), type: 'preference', importance: 3 })
+  const sm = await s1.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const fid = sm.folders[0].id
+  const libDir = libRootOf(sm, fid)
+
+  // 手工还原成旧版布局：<根>/notes 平铺 + <根>/.index + <根>/.deleted
+  mkdirSync(join(LIB, 'notes'), { recursive: true })
+  mkdirSync(join(LIB, '.index'), { recursive: true })
+  mkdirSync(join(LIB, '.deleted'), { recursive: true })
+  const files = readdirSync(join(libDir, 'notes'))
+  const entries = []
+  for (const f of files) {
+    copyFileSync(join(libDir, 'notes', f), join(LIB, 'notes', f))
+    entries.push({
+      id: f.replace('.md', ''),
+      folder: fid,
+      type: 'fact',
+      importance: 3,
+      createdAt: null,
+      sessionId: null,
+      origin: 'agent',
+      summary: null,
+      text: '',
+      accessCount: 0,
+      lastUsedAt: null,
+      deletedAt: null,
+    })
+  }
+  const trashName = 'A-2026-12-02-10-00-0001.md'
+  writeFileSync(
+    join(LIB, '.deleted', trashName),
+    '---\nid: ' + trashName.replace('.md', '') + '\ntype: fact\nimportance: 3\ncreatedAt: 2026-12-02T02:00:00.000Z\nfolder: ' + fid + '\n---\n\n旧回收站条目\n',
+  )
+  writeFileSync(join(LIB, '.index', 'notes.jsonl'), entries.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  rmSync(libDir, { recursive: true, force: true })
+
+  const s2 = boot() // 启动 → 自动拆分
+  const snapS = await s2.post({ action: 'limits', limits: {} })
+  check('旧库拆分：记忆条数没丢', snapS.alive === 2, String(snapS.alive))
+  check('旧库拆分：落到文件夹库', mdUnder(libRootOf(sm, fid), 'notes').length === 2, JSON.stringify(readdirSync(LIB)))
+  check('旧库拆分：旧 notes 已归档', !existsSync(join(LIB, 'notes')), JSON.stringify(readdirSync(LIB)))
+  check('旧库拆分：留了 .legacy 备份', readdirSync(LIB).some((d) => d.startsWith('.legacy-')), JSON.stringify(readdirSync(LIB)))
+  check('旧库拆分：回收站条目归位', mdUnder(libRootOf(sm, fid), '.deleted').length === 1, JSON.stringify(readdirSync(libRootOf(sm, fid))))
+  check('旧库拆分：召回能读到', s2.sections[0].text({}).includes('旧库甲'), s2.sections[0].text({}).slice(0, 120))
+  reset()
+}
+
+// ---------- T. 旧库拆分按会话归属（记忆跟着智能体走）----------
+{
+  reset()
+  const st0 = boot()
+  const made = await st0.post({ action: 'soul.create', name: '乙智能体' })
+  const soulB2 = made.souls.find((s) => s.name === '乙智能体')
+  const fidB2 = soulB2.folderId
+  const fidA2 = made.folders.find((f) => f.id !== fidB2).id
+  const tMode = await st0.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  await st0.post({ action: 'soul.ensure', sessionId: 'session-bbb', soulId: soulB2.id })
+  const libA2 = libRootOf(tMode, fidA2)
+  const libB2 = libRootOf(tMode, fidB2)
+  check('会话拆分：两个文件夹就绪', !!fidB2 && !!fidA2 && fidB2 !== fidA2, JSON.stringify({ fidB2, fidA2 }))
+
+  // 手写一份旧版单库：一条属于 bbb 会话、一条没会话归属（靠 folder 字段）
+  mkdirSync(join(LIB, 'notes'), { recursive: true })
+  const mk = (id, sessionId, folder, text) =>
+    '---\nid: ' + id + '\ntype: fact\nimportance: 3\ncreatedAt: 2026-12-03T02:00:00.000Z\nfolder: ' + folder + '\nsessionId: ' + sessionId + '\norigin: agent\n---\n\n' + text + '\n'
+  writeFileSync(join(LIB, 'notes', 'A-2026-12-03-10-00-0001.md'), mk('A-2026-12-03-10-00-0001', 'session-bbb', fidA2, '属于乙会话的记忆'))
+  writeFileSync(join(LIB, 'notes', 'A-2026-12-03-10-01-0002.md'), mk('A-2026-12-03-10-01-0002', '', fidA2, '没有会话归属的记忆'))
+  rmSync(libA2, { recursive: true, force: true })
+  rmSync(libB2, { recursive: true, force: true })
+
+  const st1 = boot()
+  const snapT = await st1.post({ action: 'limits', limits: {} })
+  check('会话拆分：两个库文件总共 2 条', mdUnder(LIB, 'notes').length === 2, String(mdUnder(LIB, 'notes').length))
+  check('会话拆分：乙会话那条进了乙的库', mdUnder(libB2, 'notes').length === 1, JSON.stringify(readdirSync(LIB)))
+  check('会话拆分：无归属那条留在原文件夹库', mdUnder(libA2, 'notes').length === 1, String(mdUnder(libA2, 'notes').length))
+  const movedFile = mdUnder(libB2, 'notes')[0]
+  check('会话拆分：folder 字段已改写', readFileSync(movedFile, 'utf8').includes('folder: ' + fidB2), readFileSync(movedFile, 'utf8').slice(0, 60))
+  check('会话拆分：正文完整', readFileSync(movedFile, 'utf8').includes('属于乙会话的记忆'))
+  reset()
+}
+
+// ---------- U. 会话同步：改名跟着改，真删连记忆库一起清 ----------
+{
+  reset()
+  const HOME_T = DIR + '/.test-home'
+  mkdirSync(join(HOME_T, 'sessions', 'ws1', 'session-aaa'), { recursive: true })
+  mkdirSync(join(HOME_T, 'sessions', 'ws1', 'session-arch'), { recursive: true })
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = HOME_T
+  try {
+    const su = boot()
+    await su.post({ action: 'soul.ensure', sessionId: 'session-aaa', sessionTitle: '旧名字' })
+    await su.post({ action: 'add', note: '会话同步测试 ' + Math.random().toString(36).slice(2, 8), type: 'fact', importance: 3 })
+    const uMode = await su.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+    const uFid = uMode.folders[0].id
+    check('同步：库目录先用会话名', existsSync(join(LIB, '旧名字')), JSON.stringify(readdirSync(LIB)))
+
+    const renamed = await su.post({ action: 'sessions.sync', sessions: [{ id: 'session-aaa', title: '新名字' }] })
+    check('同步：改名计 1 次', renamed.sync && renamed.sync.renamed === 1, JSON.stringify(renamed.sync))
+    const soulA = (renamed.souls || []).find((s) => s.id === uMode.souls[0].id)
+    check('同步：智能体名跟着改', !!soulA && soulA.name === '新名字', JSON.stringify(soulA))
+    const folderA = (renamed.folders || []).find((f) => f.id === uFid)
+    check('同步：文件夹名跟着改', !!folderA && folderA.name === '新名字 的记忆', JSON.stringify(folderA))
+    check('同步：库目录跟着改', existsSync(join(LIB, '新名字')) && !existsSync(join(LIB, '旧名字')), JSON.stringify(readdirSync(LIB)))
+
+    // 归档 = 磁盘还在，绝不能删
+    const arch = await su.post({ action: 'sessions.sync', sessions: [{ id: 'session-arch', title: '归档的会话' }] })
+    check('同步：磁盘上还在的会话不删', ((arch.sync && arch.sync.pruned) || []).length === 0 && (arch.souls || []).length === 1, JSON.stringify(arch.sync))
+
+    // 真删：目录没了、列表里也没有
+    rmSync(join(HOME_T, 'sessions', 'ws1', 'session-aaa'), { recursive: true, force: true })
+    const pr = await su.post({ action: 'sessions.sync', sessions: [{ id: 'session-arch', title: '归档的会话' }] })
+    check('同步：真删的会话被解绑', ((pr.sync && pr.sync.pruned) || []).length === 1, JSON.stringify(pr.sync))
+    check('同步：已经没有旧灵魂', !(pr.souls || []).some((s) => s.name === '新名字'), JSON.stringify((pr.souls || []).map((s) => s.name)))
+    check('同步：记忆库移进 .removed', !existsSync(join(LIB, '新名字')) && readdirSync(LIB).some((d) => d.startsWith('.removed-')), JSON.stringify(readdirSync(LIB)))
+    check('同步：引擎仍有可用灵魂', (pr.souls || []).length >= 1, String((pr.souls || []).length))
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+  }
+  reset()
+}
+
+// ---------- V. 人格卡并入记忆库（personal/）----------
+{
+  reset()
+  const sv = boot()
+  const vMode0 = await sv.post({ action: 'soul.ensure', sessionId: 'session-v1', sessionTitle: '人格卡会话' })
+  await sv.post({ action: 'add', note: '人格卡测试记忆 ' + Math.random().toString(36).slice(2, 8), type: 'fact', importance: 3 })
+  const vMode = await sv.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const vSoul = vMode.souls[0]
+  const vRoot = libRootOf(vMode, vMode.folders[0].id)
+  const vDir = join(vRoot, 'personal', vSoul.id)
+  check('人格卡：personal 目录已建', existsSync(vDir), JSON.stringify(readdirSync(vRoot)))
+  check('人格卡：persona.json 已生成', existsSync(join(vDir, 'persona.json')))
+  check('人格卡：persona.md 已生成', existsSync(join(vDir, 'persona.md')))
+  const vCard = JSON.parse(readFileSync(join(vDir, 'persona.json'), 'utf8'))
+  check('人格卡：格式与名字正确', vCard.format === 'dsh-soul-persona/1' && vCard.name === '人格卡会话', JSON.stringify({ f: vCard.format, n: vCard.name }))
+  check('人格卡：记了记忆条数', vCard.notes && vCard.notes.alive === 1, JSON.stringify(vCard.notes))
+  check('人格卡：md 里有标题和分节', readFileSync(join(vDir, 'persona.md'), 'utf8').includes('# 人格卡会话 · 人格卡') && readFileSync(join(vDir, 'persona.md'), 'utf8').includes('## 基础引导'))
+
+  // 改人格 → 卡跟着刷新
+  await sv.post({ action: 'persona', seed: '改过的新种子。' })
+  const vCard2 = JSON.parse(readFileSync(join(vDir, 'persona.json'), 'utf8'))
+  check('人格卡：改 seed 后自动刷新', vCard2.seed === '改过的新种子。', vCard2.seed)
+
+  // 用 persona.json 导入：只换人格，记忆不动
+  const cardFile = join(DIR, '.test-persona.json')
+  const edited = Object.assign({}, vCard2, { seed: '从卡导入的种子。', name: '导入来的名字' })
+  writeFileSync(cardFile, JSON.stringify(edited, null, 2))
+  const vImp = await sv.post({ action: 'import', file: cardFile })
+  check('人格卡：导入成功', vImp.ok === true && !!vImp.personaImported, JSON.stringify(vImp).slice(0, 120))
+  check('人格卡：导入改了 seed', vImp.persona && vImp.persona.seed === '从卡导入的种子。', vImp.persona && vImp.persona.seed)
+  check('人格卡：记忆没被清', vImp.alive === 1, String(vImp.alive))
+  const vRoot2 = libRootOf(vImp, vImp.folders[0].id)
+  const vDir2 = join(vRoot2, 'personal', vSoul.id)
+  check('人格卡：导入后库目录跟着改名', vRoot2.endsWith('导入来的名字'), vRoot2)
+  check('人格卡：导入后卡跟着变', existsSync(join(vDir2, 'persona.json')) && JSON.parse(readFileSync(join(vDir2, 'persona.json'), 'utf8')).name === '导入来的名字')
+  rmSync(cardFile, { force: true })
+
+  // 组：两个智能体共用一个库，各有自己的 personal/<id>/
+  reset()
+  const sg = boot()
+  const gMade = await sg.post({ action: 'soul.group', sessionIds: ['s-g1', 's-g2'], sessionTitles: ['组甲', '组乙'] })
+  const gMode = await sg.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const gFid = gMade.folders[0].id
+  const gRoot = libRootOf(gMode, gFid)
+  const gSouls = gMode.souls.map((s) => s.id)
+  check('人格卡：组里每个智能体各一份', gSouls.length === 2 && gSouls.every((id) => existsSync(join(gRoot, 'personal', id, 'persona.json'))), JSON.stringify(gSouls))
+  reset()
+}
+
+// ---------- W. 整机备份（配置 + 记忆）----------
+{
+  reset()
+  const BK = DIR + '/.test-backup'
+  rmSync(BK, { recursive: true, force: true })
+  mkdirSync(BK, { recursive: true })
+  const sw = boot()
+  await sw.post({ action: 'add', note: '整机备份测试 ' + Math.random().toString(36).slice(2, 8), type: 'fact', importance: 3 })
+  const wMode = await sw.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const wRoot = libRootOf(wMode, wMode.folders[0].id)
+
+  const w1 = await sw.post({ action: 'backup.full', dir: BK })
+  check('整机备份：返回成功', w1.ok === true && !!w1.backup, JSON.stringify(w1).slice(0, 120))
+  const dirs = readdirSync(BK)
+  check('整机备份：生成时间戳目录', dirs.length === 1 && dirs[0].startsWith('soul-grow-备份-'), JSON.stringify(dirs))
+  const out = join(BK, dirs[0])
+  check('整机备份：含 state.json', existsSync(join(out, 'state.json')))
+  check('整机备份：含记忆正文', mdUnder(join(out, 'memory'), 'notes').length === 1, JSON.stringify(readdirSync(out)))
+  check('整机备份：含人格卡', readdirSync(join(out, 'memory'), { withFileTypes: true }).some((e) => existsSync(join(out, 'memory', e.name, 'personal'))))
+  check('整机备份：条数统计正确', w1.backup.notes === 1, JSON.stringify(w1.backup))
+
+  const inside = await sw.post({ action: 'backup.full', dir: join(wRoot, 'bk') })
+  check('整机备份：拒绝备份到库内', inside.ok === false && inside.reason === 'inside-library', JSON.stringify(inside).slice(0, 100))
+  const rel = await sw.post({ action: 'backup.full', dir: 'relative-bk' })
+  check('整机备份：拒绝相对路径', rel.ok === false && rel.reason === 'relative')
+  const empty = await sw.post({ action: 'backup.full', dir: '' })
+  check('整机备份：拒绝空目标', empty.ok === false && empty.reason === 'no-target')
+  rmSync(BK, { recursive: true, force: true })
+  reset()
+}
+
+// ---------- X. 源码编码（BOM 会让 DSH 直接加载失败，踩过多次）----------
+{
+  const ROOT = join(DIR, '..')
+  const top = readdirSync(ROOT, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name)
+  const files = top
+    .filter((f) => /\.(js|mjs|json|md|yml|yaml|txt)$/i.test(f) || f === 'LICENSE')
+    .concat(readdirSync(join(ROOT, 'locale')).filter((f) => f.endsWith('.json')).map((f) => 'locale/' + f))
+  const hasBom = []
+  const invalid = []
+  for (const f of files) {
+    const b = readFileSync(join(ROOT, f))
+    if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) hasBom.push(f)
+    if (b.length >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) hasBom.push(f + '(UTF-16)')
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(b)
+    } catch {
+      invalid.push(f)
+    }
+  }
+  check('源码全部无 BOM', hasBom.length === 0, JSON.stringify(hasBom))
+  check('源码全部是合法 UTF-8', invalid.length === 0, JSON.stringify(invalid))
+  check('package.json 首字符是 {', readFileSync(join(ROOT, 'package.json'), 'utf8').charAt(0) === '{')
+  check('cordis.patch.yml 首字符是 -', readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8').trimStart().charAt(0) === '-')
+}
+
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
 process.exit(fail === 0 ? 0 : 1)

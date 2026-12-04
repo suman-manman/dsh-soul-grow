@@ -22,9 +22,10 @@ export function createLibrary(options = {}) {
   const deletedDir = join(root, '.deleted')
   const indexDir = join(root, '.index')
   const indexFile = join(indexDir, 'notes.jsonl')
+  const personalDir = join(root, 'personal')
 
   function ensure() {
-    for (const d of [root, notesDir, deletedDir, indexDir]) mkdirSync(d, { recursive: true })
+    for (const d of [root, notesDir, deletedDir, indexDir, personalDir]) mkdirSync(d, { recursive: true })
   }
 
   function fileOf(id) {
@@ -234,7 +235,7 @@ export function createLibrary(options = {}) {
   }
 
   return {
-    paths: { root, notesDir, deletedDir, indexFile },
+    paths: { root, notesDir, deletedDir, indexFile, personalDir },
     ensure,
     load,
     scan,

@@ -1,4 +1,4 @@
-// Settings page for dsh-soul-grow v1.3: 两页结构
+// Settings page for dsh-soul-grow v2.3: 两页结构
 //   第一页：选择更改项（单智能体 / 智能体组）
 //   第二页：基础记忆 / 基础性格 / 记忆调节 / 记忆 / 存储位置
 window.__ModuleLoader__.load({
@@ -120,6 +120,8 @@ window.__ModuleLoader__.load({
       const [edit, setEdit] = useState(null)
       const [openId, setOpenId] = useState(null)
       const [extDir, setExtDir] = useState('')
+      const [moveTo, setMoveTo] = useState('')
+      const [backupTo, setBackupTo] = useState('')
       const [importPath, setImportPath] = useState('')
       const [newSoulName, setNewSoulName] = useState('')
       const [renamingFolder, setRenamingFolder] = useState('')
@@ -168,9 +170,66 @@ window.__ModuleLoader__.load({
           .finally(() => setBusy(false))
       }
 
+      /** 只刷新只读信息（路径 / 库列表 / 条数），不动正在编辑的表单 */
+      const refresh = () =>
+        api
+          .get()
+          .then((nx) => {
+            if (nx && nx.ok) setD(nx)
+          })
+          .catch(() => {})
+
       useEffect(() => {
         api.get().then(apply)
       }, [])
+
+      // 路径、库列表、条数这些只读信息定时跟磁盘对齐（不碰表单，正在输入的字不会丢）
+      useEffect(() => {
+        const tick = () => {
+          try {
+            if (typeof document !== 'undefined' && document.hidden) return
+          } catch {}
+          refresh()
+        }
+        const timer = setInterval(tick, 6000)
+        let onVis = null
+        try {
+          onVis = () => {
+            if (!document.hidden) tick()
+          }
+          document.addEventListener('visibilitychange', onVis)
+        } catch {}
+        return () => {
+          clearInterval(timer)
+          try {
+            if (onVis) document.removeEventListener('visibilitychange', onVis)
+          } catch {}
+        }
+      }, [])
+
+      // 会话改名/被删：打开设置页时跟 DSH 同步一次（删掉的会话，插件里连记忆库一起清）
+      const sessionSig = sessions.map((s) => s.id + '\u0001' + s.title).join('\u0002')
+      useEffect(() => {
+        if (!sessions.length) return
+        let gone = false
+        api
+          .post({ action: 'sessions.sync', sessions: sessions.map((s) => ({ id: s.id, title: s.title })) })
+          .then((nx) => {
+            if (gone || !nx || !nx.ok) return
+            const c = nx.sync || {}
+            const bits = []
+            if (c.renamed) bits.push('改名 ' + c.renamed + ' 个')
+            if (c.pruned && c.pruned.length) bits.push('删除会话 ' + c.pruned.length + ' 个')
+            if (c.removedLibraries && c.removedLibraries.length) bits.push('移走记忆库 ' + c.removedLibraries.length + ' 个')
+            if (!bits.length) return
+            apply(nx)
+            setMsg('已同步会话：' + bits.join('，'))
+          })
+          .catch(() => {})
+        return () => {
+          gone = true
+        }
+      }, [sessionSig])
 
       if (!d) return h('div', { style: { padding: 16, color: C.dim } }, '读取中…')
 
@@ -195,6 +254,19 @@ window.__ModuleLoader__.load({
         .map((f) => ({ folder: f, members: souls.filter((s) => s.folderId === f.id && (s.sessions || []).length) }))
         .filter((g) => g.members.length > 1)
       const groupedSoulIds = new Set(groups.flatMap((g) => g.members.map((m) => m.id)))
+
+      // 第一页按「会话标题」显示对象，第二页顶部和记忆库名都跟着它，三处叫法保持一致
+      const titleOfSoul = (soul) => {
+        const sid = ((soul && soul.sessions) || [])[0]
+        const s = sessions.find((x) => x.id === sid)
+        return s ? s.title : soul ? soul.name : ''
+      }
+      const labelOfFolder = (folderId) => {
+        const f = folders.find((x) => x.id === folderId)
+        const members = souls.filter((s) => s.folderId === folderId && (s.sessions || []).length)
+        if (members.length === 1) return titleOfSoul(members[0])
+        return f ? f.name : String(folderId)
+      }
 
       // 已归档 / 未归档分开
       const archivedSet = new Set(d.archivedSessionIds || [])
@@ -366,10 +438,10 @@ window.__ModuleLoader__.load({
         null,
         h(Grid, { style: { marginBottom: 12 } },
           h(Btn, { onClick: () => { setPage('list'); setMsg('') } }, '← 返回'),
-          h('span', { style: hint }, activeSoul ? activeSoul.name : ''),
+          h('span', { style: hint }, activeSoul ? titleOfSoul(activeSoul) : ''),
           groupMates.length > 1
             ? h('select', { value: d.activeSoulId, onChange: (e) => run({ action: 'soul.select', id: e.target.value }), style: input },
-                groupMates.map((s) => h('option', { key: s.id, value: s.id }, s.name)))
+                groupMates.map((s) => h('option', { key: s.id, value: s.id }, titleOfSoul(s))))
             : null,
           groupMates.length > 1 ? h('span', { style: hint }, '组内共享记忆') : null,
           h(Btn, {
@@ -383,6 +455,10 @@ window.__ModuleLoader__.load({
         ),
 
         // ---- 0. 说明与提醒（全部选项） ----
+        d.alive === 0 && (!d.library || d.library.mode !== 'files')
+          ? h('div', { style: { padding: '8px 12px', borderRadius: 8, marginBottom: 12, border: '1px solid ' + C.line, fontSize: 13, color: C.warn } },
+              '第一次用？三步：① 在「基础记忆」写一句基础引导（她从这里起步）→ ② 想看到可读的记忆文件，去「记忆库」点「切换到文件模式」→ ③ 正常聊天，她自己挑该记的事。')
+          : null,
         h(Sec, { title: '说明与提醒', hint: '每一项设置到底影响什么、有什么风险，都写在这里。出问题先看这一屏。' },
           h('details', { style: { fontSize: 12 }, open: false },
             h('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, '点开看：每个选项的说明与提醒（含危险操作）'),
@@ -433,11 +509,16 @@ window.__ModuleLoader__.load({
               h('div', null, '· 「Top15 / 最低5」：按实际检索分排序，最高的最常被注入，最低的就是"快被忘掉"的那几条。'),
               h('div', null, '· 「在资源管理器打开记忆库」：批量看/改文件用；改完记得回来点「重建索引」。'),
 
-              h('div', { style: { fontWeight: 600, marginTop: 10 } }, '存储位置'),
-              h('div', null, '· 「外部镜像」：填一个目录（U 盘/另一块盘/网盘同步夹），每次保存都镜像一份；不可用时自动降级为本地。'),
+              h('div', { style: { fontWeight: 600, marginTop: 10 } }, '存储与备份'),
+              h('div', null, '· 「现在在哪」：插件目录、日志目录、配置文件、记忆库目录，都只读展示。'),
+              h('div', null, '· 「配置镜像」：填一个目录（U 盘/另一块盘/网盘同步夹），每次保存把 state.json 镜像一份；只含配置，不含记忆。'),
               h('div', { color: '#d9534f' }, '  ⚠ 多台机器同时改同一份镜像会互相覆盖（最后写入者胜），别两边开着改。'),
-              h('div', null, '· 「浏览…」调起系统文件夹选择框，选完要再点「保存位置」才生效。'),
+              h('div', null, '· 「整机备份」：选个目录点「开始备份」，把 state.json + 整个 memory 复制成「soul-grow-备份-时间戳」文件夹，配置和记忆一起留底。'),
+              h('div', { color: '#d9534f' }, '  ⚠ 「记忆库迁移」是换位置不是备份；旧目录改名保留，新位置在用。'),
+              h('div', null, '· 「浏览…」调起系统文件夹选择框，选完要再点对应的保存/开始按钮才生效。'),
               h('div', null, '· 「导出人格包」= 人格 + 记忆打包成 .dshpersona，换机器/备份用；「导入」会整体替换当前状态。'),
+              h('div', null, '· 每个库里的 personal/<智能体 id>/ 是人格卡：persona.md 给人看，persona.json 可以「导入」——只替换人格，不动记忆。'),
+              h('div', null, '· 日志在插件数据目录的 logs/ 下：纯文本-年月.log 是人话流水（记事本直接看），audit-年月.jsonl 是机器审计（排查用）。'),
               h('div', { color: '#d9534f' }, '  ⚠ 导入前先导出一次当前状态，导入不可撤销。'),
 
               h('div', { style: { fontWeight: 600, marginTop: 10 } }, '记忆展示'),
@@ -782,8 +863,41 @@ window.__ModuleLoader__.load({
             : null,
         ),
 
-        // ---- 5. 存储位置 ----
-        h(Sec, { title: '配置文件与外部镜像', hint: '这里说的是“配置”（人格、准则、滑杆、组关系），不是记忆。记忆在记忆库（notes/*.md）。填空目录可把配置镜像一份到 U 盘/网盘；不可用时自动降级。' },
+        // ---- 5. 存储与备份（位置 / 镜像 / 整机备份 / 搬家 / 人格包） ----
+        h(Sec, { title: '存储与备份', hint: '东西放在哪、怎么留底、怎么搬走，都在这一块。配置走「镜像」，记忆走「整机备份」或「搬家」；每个库里 notes/ 是记忆、.deleted/ 是回收站、.index/ 是可重建的索引、personal/ 是人格卡。' },
+
+          // 5.1 现在在哪
+          h(Grid, { style: { marginBottom: 6 } },
+            h('span', { style: { fontWeight: 600, fontSize: 13 } }, '现在在哪'),
+            h('span', { style: hint }, '· 每 6 秒自动跟磁盘对齐'),
+            h(Btn, { disabled: busy, onClick: () => refresh().then(() => setMsg('已刷新：路径和库列表都是刚从磁盘读的')) }, '立即刷新'),
+          ),
+          h('div', { style: { fontSize: 13, marginBottom: 2 } }, '插件文件位置：'),
+          h('div', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', color: C.dim, margin: '2px 0 8px' } },
+            d.pluginDir || '（未知）'),
+          h('div', { style: { fontSize: 13 } }, '日志位置：'),
+          h('div', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', color: C.dim, margin: '2px 0 8px' } },
+            (st.auditDir || '（未知）') + '（纯文本-年月.log 给人看；audit-年月.jsonl 给机器查）'),
+          h('div', { style: { fontSize: 13 } }, '配置文件（只存设置，不含记忆正文）：'),
+          h('div', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', color: C.dim, margin: '2px 0 8px' } },
+            st.localFile || d.file),
+          h('div', { style: { fontSize: 13 } }, '记忆库位置：'),
+          h('div', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', color: C.dim, margin: '2px 0 6px' } },
+            d.library && d.library.mode === 'files'
+              ? d.library.root + '（共 ' + (d.library.libraries || []).length + ' 个库，' + (d.library.onDisk || 0) + ' 个文件）'
+              : '未启用文件模式，记忆在 ' + (st.localFile || d.file)),
+          d.library && d.library.mode === 'files' && (d.library.libraries || []).length
+            ? h('div', { style: { margin: '0 0 4px' } },
+                d.library.libraries.slice(0, 8).map((x) =>
+                  h('div', { key: x.folderId, style: { fontSize: 11, color: C.dim, fontFamily: 'monospace', wordBreak: 'break-all' } },
+                    '· ' + labelOfFolder(x.folderId) + '：' + (x.notes || 0) + ' 条 → ' + x.root)),
+                d.library.libraries.length > 8
+                  ? h('div', { style: hint }, '…共 ' + d.library.libraries.length + ' 个库，只列前 8 个')
+                  : null)
+            : null,
+
+          // 5.2 配置镜像
+          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '配置镜像（只备配置，不含记忆）'),
           h(Grid, null,
             h('input', { value: extDir, placeholder: '例如 D:\\soul-grow-config',
               onChange: (e) => setExtDir(e.target.value),
@@ -793,24 +907,131 @@ window.__ModuleLoader__.load({
               api.pickFolder().then((r) => {
                 if (r && r.ok && r.path) setExtDir(r.path)
                 else if (r && r.reason === 'cancelled') setMsg('已取消选择')
-                else setMsg('选择文件夹失败（可能当前环境不支持）')
+                else setMsg('弹不出选择框（当前系统或运行环境不支持），请手动粘贴完整路径')
               })
             } }, '浏览…'),
             h(Btn, { primary: true, disabled: busy, onClick: () => run({ action: 'storage', externalDir: extDir }) }, '保存位置'),
             h(Btn, { disabled: busy || !storage.externalDir, onClick: () => run({ action: 'sync' }) }, '立即同步'),
           ),
-          h('div', { style: Object.assign({ marginTop: 8 }, hint) }, '配置文件（只存设置，不含记忆正文）：' + (st.localFile || d.file)),
-          h('div', { style: hint },
+          h('div', { style: Object.assign({ marginTop: 6 }, hint) },
             '配置镜像：' + (storage.externalDir || '未设置') + (storage.externalDir ? (st.online ? ' · 在线' : ' · 离线') : '') + (storage.externalDir && d.library && d.library.root && storage.externalDir.startsWith(d.library.root) ? '  ⚠ 不要填记忆库内部目录' : '')),
           st.lastSyncAt ? h('div', { style: hint }, '最近同步：' + st.lastSyncAt) : null,
           st.lastError ? h('div', { style: { fontSize: 12, color: C.err } }, '错误：' + st.lastError) : null,
-          h(Grid, { style: { marginTop: 8 } },
+
+          // 5.3 整机备份
+          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '整机备份（配置 + 记忆一起复制）'),
+          h(Grid, null,
+            h('input', {
+              value: backupTo,
+              placeholder: '选一个备份文件夹，例如 F:\\soul-grow-backup',
+              onChange: (e) => setBackupTo(e.target.value),
+              style: Object.assign({}, input, { flex: 1, minWidth: 220 }),
+            }),
+            h(Btn, {
+              disabled: busy,
+              onClick: () => {
+                setMsg('')
+                api.pickFolder().then((r) => {
+                  if (r && r.ok && r.path) setBackupTo(r.path)
+                  else if (r && r.reason === 'cancelled') setMsg('已取消选择')
+                  else setMsg('弹不出选择框（当前系统或运行环境不支持），请手动粘贴完整路径')
+                })
+              },
+            }, '浏览…'),
+            h(Btn, {
+              primary: true,
+              disabled: busy || !backupTo.trim(),
+              onClick: () => {
+                const to = backupTo.trim()
+                if (!to) return
+                setBusy(true)
+                setMsg('')
+                api
+                  .post({ action: 'backup.full', dir: to })
+                  .then((nx) => {
+                    if (nx && nx.ok && nx.backup) {
+                      apply(nx)
+                      setMsg('备份完成：' + nx.backup.notes + ' 条记忆 + 配置 → ' + nx.backup.path)
+                    } else {
+                      setMsg('备份失败：' + ((nx && (nx.error || nx.reason)) || '未知原因'))
+                    }
+                  })
+                  .catch((e) => setMsg('备份失败：' + String((e && e.message) || e)))
+                  .finally(() => setBusy(false))
+              },
+            }, '开始备份'),
+          ),
+          h('div', { style: Object.assign({ marginTop: 6 }, hint) },
+            '存成「<目标>\\soul-grow-备份-年月日-时分秒\\」，里面有 state.json（配置）和 memory（全部记忆库）。拷到 U 盘或网盘就是完整留底。'),
+
+          // 5.4 记忆库迁移
+          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '记忆库迁移（把库挪到别的盘）'),
+          h(Grid, null,
+            h('span', { style: Object.assign({ width: 64 }, hint) }, '原位置'),
+            h('span', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', color: C.dim, flex: 1, minWidth: 180 } },
+              (d.library && d.library.mode === 'files' && d.library.root) || '（未启用文件模式）'),
+          ),
+          h(Grid, { style: { marginTop: 6 } },
+            h('span', { style: Object.assign({ width: 64 }, hint) }, '目标位置'),
+            h('input', {
+              value: moveTo,
+              placeholder: '选一个空文件夹，例如 D:\\soul-grow-memory',
+              onChange: (e) => setMoveTo(e.target.value),
+              style: Object.assign({}, input, { flex: 1, minWidth: 180 }),
+            }),
+            h(Btn, {
+              disabled: busy,
+              onClick: () => {
+                setMsg('')
+                api.pickFolder().then((r) => {
+                  if (r && r.ok && r.path) setMoveTo(r.path)
+                  else if (r && r.reason === 'cancelled') setMsg('已取消选择')
+                  else setMsg('弹不出选择框（当前系统或运行环境不支持），请手动粘贴完整路径')
+                })
+              },
+            }, '浏览…'),
+            h(Btn, {
+              primary: true,
+              disabled: busy || !moveTo.trim(),
+              onClick: () => {
+                const to = moveTo.trim()
+                if (!confirm('把记忆库搬到：\n' + to + '\n\n会先复制并核对条数，成功后才切换；旧目录改名保留、不删除。继续？')) return
+                setBusy(true)
+                setMsg('')
+                api
+                  .post({ action: 'files.migrate', targetDir: to })
+                  .then((nx) => {
+                    if (nx && nx.ok) {
+                      const m = nx.migration || {}
+                      apply(nx)
+                      setMoveTo('')
+                      setMsg(
+                        '迁移完成：' + (m.notes || 0) + ' 条已搬到 ' + m.to +
+                          (m.keptAt ? '；旧目录保留为 ' + m.keptAt : '；旧目录改名失败，请手动清理'),
+                      )
+                    } else {
+                      setMsg('迁移失败：' + ((nx && (nx.error || nx.reason)) || '未知原因'))
+                    }
+                  })
+                  .catch((e) => setMsg('迁移失败：' + String((e && e.message) || e)))
+                  .finally(() => setBusy(false))
+              },
+            }, '开始迁移'),
+          ),
+          h('div', { style: Object.assign({ marginTop: 6 }, hint) },
+            '顺序是：复制 → 核对条数 → 切换配置 → 旧目录改名。中途失败不动原库，原位置照样能用。'),
+
+          // 5.5 人格包
+          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '人格包（单个人格或整机打包）'),
+          h(Grid, null,
             h(Btn, { disabled: busy, onClick: () => run({ action: 'export' }) }, '导出人格包'),
-            h('input', { value: importPath, placeholder: '导入：填 .dshpersona 完整路径',
+            h('input', { value: importPath, placeholder: '导入：.dshpersona 或 persona.json 完整路径',
               onChange: (e) => setImportPath(e.target.value),
               style: Object.assign({}, input, { flex: 1, minWidth: 200 }) }),
             h(Btn, { disabled: busy || !importPath.trim(), onClick: () => run({ action: 'import', file: importPath.trim() }) }, '导入'),
           ),
+          h('div', { style: Object.assign({ marginTop: 6 }, hint) },
+            '「导出人格包」= 配置 + 记忆打成一个 .dshpersona；「导入 persona.json」= 只换人格、不动记忆。导入会整体替换当前状态，导入前先导出一份。'),
           d.exported ? h('div', { style: Object.assign({ marginTop: 6 }, hint) }, '已导出：' + d.exported) : null,
         ),
 

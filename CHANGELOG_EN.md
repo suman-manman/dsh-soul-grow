@@ -1,0 +1,45 @@
+# CHANGELOG (English, condensed)
+
+> The authoritative changelog is the Chinese [CHANGELOG.md](./CHANGELOG.md).
+
+## 2.3.0 — 2026-12-05
+
+**One library per memory folder** — a single agent or an agent group owns one library, with the internal layout unchanged (`notes/`, `.deleted/`, `.index/`, plus `personal/`).
+
+- Layout: `<memory root>/<library name>/{notes, .deleted, .index, personal}`; the folder name is the session/group name (the ` 的记忆` suffix is dropped), legacy `f1`-style directories are renamed on startup.
+- **Legacy split**: on first start, an old flat library (`<root>/notes`) is split by **session ownership** (`sessionId → agent → memory folder`), falling back to the `folder` front-matter field; the old directory is archived as `.legacy-<timestamp>`.
+- Search, trash, delete/restore, eviction, clear and index rebuild all operate per library.
+- **Persona cards**: every library gets `personal/<agent id>/persona.md` (human) and `persona.json` (importable, persona only), refreshed on every save.
+- **Storage & backup** block merges the old "File settings" and "Config mirror & persona pack": current locations (auto-refreshed), config mirror, **full backup** (`backup.full`), library migration, persona packs.
+- **Session sync**: renaming a session renames the agent, folder and library directory; deleting a session in DSH (gone from `~/.dsh/sessions`) removes the agent and moves its library to `.removed-<timestamp>/`. Archived sessions are never touched.
+- Plain-text log (`logs/纯文本-YYYY-MM.log`) alongside the JSONL audit log.
+- First-run default persona is a neutral assistant, not a personal character card.
+- Self-test: **193 checks**.
+
+## 2.2.5 — 2026-11-29
+
+Auto-memory sensitivity: concrete rules for `max`, one extra sentence for `high`, updated tool description.
+
+## 2.2.3 — 2026-11-28
+
+First npm release as `dsh-soul-grow`; LICENSE / README / settings guide included.
+
+## 2.2.2 — 2026-11-28
+
+Fixes: deleted notes no longer "revive" after index rebuild or restart; evicted notes are moved to trash. Rank view (Top 15 / Bottom 5); open library folder.
+
+## 2.2.0 — 2026-11-27
+
+File memory library: one `.md` per memory, rebuildable index, JSON/file backend switch.
+
+## 2.1.x — 2026-11-20 … 27
+
+Group dissolve, named binding, globally unique IDs, settings page rework.
+
+## 2.0.0 — 2026-11-14
+
+Major rework: soul / memory folder / memory note layers, eight persona traits, shared memory groups.
+
+## 1.x / 0.5.0 — 2026-10-31 … 11-13
+
+Early versions: single soul, self-edit, retrieval scoring, storage layer, persona packs.
