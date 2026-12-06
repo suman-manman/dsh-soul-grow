@@ -1,4 +1,4 @@
-# soul-grow v2.3.0 · Settings guide (English)
+# soul-grow v2.4.0 · Settings guide (English)
 
 > Ships with the release package. The same notes are available inline in the settings panel.
 
@@ -8,7 +8,7 @@
 - "Hide archived sessions" is on by default. Archiving is only a flag; the session file and memories stay.
 - Group actions: *Rename* changes the display name only; *Remove* copies the memories and renumbers them; ⚠ *Dissolve* keeps shared memories only in the first member.
 - *Bind to selected session* only applies to agents that have memories but no bound session.
-- If a session is **really deleted** in DSH (its folder under `~/.dsh/sessions` is gone too), the next time the settings page opens the plugin unbinds it, removes the agent, and moves its memory library to `<memory root>/.removed-<timestamp>/`. Archived sessions are never touched.
+- If a session is **really deleted** in DSH (its folder under `~/.dsh/sessions` is gone too), the next time the settings page opens the plugin unbinds it, removes the agent, and **deletes its memory library folder** (all of that session’s information goes with it; only if the folder is locked does it fall back to `.removed-<timestamp>/` for a retry). Archived sessions are never touched.
 
 ## Page 2
 
@@ -16,7 +16,7 @@
 - **Seed** — the starting text for the persona; one or two sentences is enough. *Restore to seed* reverts.
 - **Traits** — eight sliders from 1 to 9, 5 = neutral. Only values away from 5 are written into the prompt; all-5 writes nothing.
 - **Manual persona** — directly effective text, takes precedence over the sliders.
-- **Self-edit** — off / propose / auto. ⚠ *auto* hands over the right to rewrite itself; *propose* is recommended.
+- **Self-edit** — off / propose / auto. It only acts with evidence: an explicit request, the same preference confirmed twice with ≥2 supporting memories, or the same thing corrected ≥3 times; one-off moods only become memories. Hard gates: the reason must cite a memory id or the user’s words, persona edits may only append (≤200 chars), bias ±1 per edit, eagerness only to an adjacent level, bias/eagerness need ≥3 memories, and auto mode allows one change per target per 24h. ⚠ *auto* hands over the right to rewrite itself; *propose* is recommended.
 - **Eagerness** — max (judge every turn) / high (when conditions match) / low (only when asked).
 - **High conditions** — minimum importance, max per turn, allowed types (⚠ no type = nothing is remembered).
 - **Bias 0–3** — 0 = never store/recall, 3 = highest priority; changes recall ordering.

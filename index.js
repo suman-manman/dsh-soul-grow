@@ -955,7 +955,17 @@ export function apply(ctx, config = {}) {
     const s = state.persona.selfEdit
     const editable = ['persona', 'bias', 'eagerness'].filter((k) => s[k] && s[k] !== 'off')
     if (editable.length) {
-      lines.push('主人授权你修改：' + editable.join('、') + '。确有必要时调用 soul_evolve（会自动记录历史）。')
+      const label = { persona: '性格', bias: '记忆偏向', eagerness: '积极度' }
+      lines.push('主人授权你修改：' + editable.map((k) => label[k] || k).join('、') + '。确有必要时调用 soul_evolve（会自动记录历史）。')
+      lines.push('')
+      lines.push('## 关于自改')
+      lines.push('出现下面情况才动自己，否则只记记忆：')
+      lines.push('- 主人明确要求（"以后别叫我老大"）→ 可以改')
+      lines.push('- 同一个偏好被你确认 2 次以上，且记忆里已有 ≥2 条同向证据 → 可以改')
+      lines.push('- 你在同一件事上被纠正 3 次以上 → 可以改')
+      lines.push('- 一次性的抱怨、情绪、玩笑 → 不改，只记一条记忆')
+      lines.push('每次只动一小步：滑杆一次 ±1，或人格只追加一句（不超过 200 字），不整段重写。')
+      lines.push('改完要告诉主人改了什么、依据是哪几条记忆；调用 soul_evolve 时 reason 必须写明依据（记忆编号或主人原话）。')
     }
     if (state.persona.userRules.trim()) {
       lines.push('主人补充的准则（最高优先级，不可修改）：' + state.persona.userRules.trim())
@@ -1195,21 +1205,63 @@ export function apply(ctx, config = {}) {
     const mode = state.persona.selfEdit[target] || 'off'
     if (mode === 'off') return { ok: false, reason: 'not-allowed' }
 
+    // 1) 格式先挡
+    let text = ''
     if (target === 'persona') {
-      const text = String(value || '').trim()
+      text = String(value || '').trim()
       if (text.length < 2 || text.length > 1200) return { ok: false, reason: 'bad-length' }
     } else if (target === 'bias') {
       if (!value || typeof value !== 'object') return { ok: false, reason: 'bad-value' }
       for (const t of TYPES) if (!Number.isFinite(Number(value[t]))) return { ok: false, reason: 'bad-value' }
     } else if (!EAGERNESS.includes(value)) return { ok: false, reason: 'bad-value' }
 
+    // 2) 理由必须带依据：记忆编号、引号里的主人原话，或至少 20 字的说明
+    const why = String(reason || '').trim()
+    if (!why) return { ok: false, reason: 'need-reason' }
+    const hasNoteId = /[AU]-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{4}/.test(why)
+    const hasQuote = /[「“"'][^」”"']{2,}[」”"']/.test(why)
+    if (!hasNoteId && !hasQuote && why.length < 20) return { ok: false, reason: 'need-evidence' }
+
+    // 3) 小步：人格只能追加（一次 ≤200 字），偏向一次 ±1，积极度只能相邻档
+    if (target === 'persona') {
+      const base = state.persona.current || ''
+      if (base && !text.startsWith(base)) return { ok: false, reason: 'too-large' }
+      const added = base ? text.length - base.length : text.length
+      if (added > 200) return { ok: false, reason: 'too-large' }
+    } else if (target === 'bias') {
+      const cur = state.memory.bias || {}
+      for (const t of TYPES) {
+        if (Math.abs(Number(value[t] ?? 0) - Number(cur[t] ?? 0)) > 1) return { ok: false, reason: 'too-large' }
+      }
+    } else {
+      const order = ['low', 'high', 'max']
+      const a = order.indexOf(state.memory.eagerness)
+      const b = order.indexOf(value)
+      if (a >= 0 && b >= 0 && Math.abs(b - a) > 1) return { ok: false, reason: 'too-large' }
+    }
+
+    // 4) 改偏向/积极度要有素材：当前记忆库至少 3 条活记忆
+    if (target === 'bias' || target === 'eagerness') {
+      const alive = (state.memory.notes || []).filter((n) => !n.deletedAt).length
+      if (alive < 3) return { ok: false, reason: 'need-evidence' }
+    }
+
+    // 5) 自主档冷却：同一目标 24 小时内只生效一次
+    if (mode === 'auto') {
+      const last = (state.persona.history || [])
+        .filter((h) => h && h.target === target)
+        .map((h) => Date.parse(h.at || '') || 0)
+        .sort((a, b) => b - a)[0]
+      if (last && Date.now() - last < 24 * 3600 * 1000) return { ok: false, reason: 'too-frequent' }
+    }
+
     if (mode === 'propose') {
-      state.persona.proposal = { target, value, reason: String(reason || '').slice(0, 200), at: nowIso() }
+      state.persona.proposal = { target, value, reason: why.slice(0, 200), at: nowIso() }
       persist(true)
       return { ok: true, mode: 'propose' }
     }
 
-    pushHistory(target, currentValue(target), typeof value === 'string' ? value : JSON.stringify(value), reason)
+    pushHistory(target, currentValue(target), typeof value === 'string' ? value : JSON.stringify(value), why)
     applyTarget(target, value)
     persist(true)
     return { ok: true, mode: 'auto' }
@@ -1357,7 +1409,15 @@ export function apply(ctx, config = {}) {
                   : '已修改并记入历史。'
                 : v.reason === 'not-allowed'
                   ? '主人没有授权修改这项。'
-                  : '修改没有生效。',
+                  : v.reason === 'need-reason'
+                    ? '缺少理由：要写清为什么改。'
+                    : v.reason === 'need-evidence'
+                      ? '依据不足：理由里要引用记忆编号或主人原话；改偏向/积极度还需要当前库至少有 3 条记忆。'
+                      : v.reason === 'too-frequent'
+                        ? '改得太频繁：同一项 24 小时内只能生效一次。'
+                        : v.reason === 'too-large'
+                          ? '改动太大：人格只能追加一句（≤200 字），偏向一次 ±1，积极度只能相邻档。'
+                          : '修改没有生效。',
             ),
         },
         async execute(args) {
@@ -2121,18 +2181,24 @@ export function apply(ctx, config = {}) {
           if (!folder) continue
           folder.soulIds = (folder.soulIds || []).filter((x) => x !== soulId)
           if (folder.soulIds.length) continue
-          // 这个记忆文件夹没人了：整个记忆库移到 <根>/.removed-时间戳/ 下，不直接删，事后能翻
+          // 这个记忆文件夹没人了：会话被真删，信息一起清干净（库目录直接删除，不留归档）
           const dirName = folder.dir || folder.id
           const src = join(root, dirName)
-          const bin = join(root, '.removed-' + stamp)
           try {
-            if (existsSync(src)) {
-              mkdirSync(bin, { recursive: true })
-              renameSync(src, join(bin, dirName))
-            }
-            removedLibraries.push({ folderId: folder.id, dir: dirName, movedTo: join(bin, dirName) })
+            if (existsSync(src)) rmSync(src, { recursive: true, force: true })
+            removedLibraries.push({ folderId: folder.id, dir: dirName, deleted: true })
           } catch (e) {
-            removedLibraries.push({ folderId: folder.id, dir: dirName, error: String((e && e.message) || e) })
+            // 删不掉（被占用等）：退回改名归档，别留半截库；下轮同步会再试删
+            let movedTo = null
+            try {
+              const bin = join(root, '.removed-' + stamp)
+              mkdirSync(bin, { recursive: true })
+              if (existsSync(src)) {
+                renameSync(src, join(bin, dirName))
+                movedTo = join(bin, dirName)
+              }
+            } catch {}
+            removedLibraries.push({ folderId: folder.id, dir: dirName, deleted: false, movedTo, error: String((e && e.message) || e) })
           }
           libCache.delete(String(folder.id))
           delete state.folders[folder.id]

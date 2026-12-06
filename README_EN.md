@@ -98,7 +98,7 @@ Settings → page 2 → *Storage & backup*:
 ## Development
 
 ```bash
-node selftest.mjs      # 193 checks, all must pass
+node selftest.mjs      # 205 checks, all must pass
 ```
 
 Zero third-party dependencies. When publishing to npm, note that `package.json`'s `name` is `soul-grow` locally (link install), while the published package must be `dsh-soul-grow`; the `name` in `cordis.patch.yml` must be updated too.

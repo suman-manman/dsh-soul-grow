@@ -1,6 +1,6 @@
 {
-  "name": "dsh-soul-grow",
-  "version": "2.3.0",
+  "name": "soul-grow",
+  "version": "2.4.0",
   "type": "module",
   "engines": {
     "node": ">=18"
@@ -30,16 +30,7 @@
     "locale",
     "icon.png",
     "INSTALL.md",
-    "README.md",
-    "LICENSE",
-    "README_EN.md",
-    "INSTALL_EN.md",
-    "CHANGELOG.md",
-    "CHANGELOG_EN.md",
-    "设置说明.md",
-    "SETTINGS_EN.md",
-    "state.schema.md",
-    "selftest.mjs"
+    "README.md"
   ],
   "license": "MIT",
   "author": "soul-grow contributors",

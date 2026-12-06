@@ -220,7 +220,7 @@ window.__ModuleLoader__.load({
             const bits = []
             if (c.renamed) bits.push('改名 ' + c.renamed + ' 个')
             if (c.pruned && c.pruned.length) bits.push('删除会话 ' + c.pruned.length + ' 个')
-            if (c.removedLibraries && c.removedLibraries.length) bits.push('移走记忆库 ' + c.removedLibraries.length + ' 个')
+            if (c.removedLibraries && c.removedLibraries.length) bits.push('删除记忆库 ' + c.removedLibraries.length + ' 个')
             if (!bits.length) return
             apply(nx)
             setMsg('已同步会话：' + bits.join('，'))
@@ -454,6 +454,22 @@ window.__ModuleLoader__.load({
             : null,
         ),
 
+        // 待审提案置顶：一眼就能看到它在想什么
+        d.persona.proposal
+          ? h('div', { style: { padding: '10px 12px', borderRadius: 8, marginBottom: 12, border: '1px solid ' + C.warn } },
+              h('div', { style: { fontWeight: 600, fontSize: 13, color: C.warn } },
+                '待审提案：' + (d.persona.proposal.target === 'persona' ? '性格' : d.persona.proposal.target === 'bias' ? '记忆偏向' : '积极度')),
+              h('div', { style: Object.assign({ margin: '4px 0' }, hint) }, d.persona.proposal.reason || '（无理由）'),
+              h('pre', { style: { whiteSpace: 'pre-wrap', fontSize: 12, margin: '6px 0' } },
+                typeof d.persona.proposal.value === 'string'
+                  ? d.persona.proposal.value
+                  : JSON.stringify(d.persona.proposal.value)),
+              h(Grid, null,
+                h(Btn, { primary: true, disabled: busy, onClick: () => run({ action: 'proposal', decision: 'accept' }) }, '接受'),
+                h(Btn, { disabled: busy, onClick: () => run({ action: 'proposal', decision: 'reject' }) }, '拒绝'),
+              ))
+          : null,
+
         // ---- 0. 说明与提醒（全部选项） ----
         d.alive === 0 && (!d.library || d.library.mode !== 'files')
           ? h('div', { style: { padding: '8px 12px', borderRadius: 8, marginBottom: 12, border: '1px solid ' + C.line, fontSize: 13, color: C.warn } },
@@ -588,7 +604,7 @@ window.__ModuleLoader__.load({
           h(Grid, { style: { marginTop: 8, marginBottom: 12 } },
             h(Btn, { primary: true, disabled: busy, onClick: () => run({ action: 'persona', current }) }, '保存性格'),
           ),
-          h('div', { style: Object.assign({ marginBottom: 6 }, hint) }, '是否允许其自行修改'),
+          h('div', { style: Object.assign({ marginBottom: 6 }, hint) }, '是否允许其自行修改（只在有依据、小步的前提下才会动）'),
           ['persona', 'bias', 'eagerness'].map((k) =>
             h(Grid, { key: k, style: { marginBottom: 4 } },
               h('span', { style: { width: 80, fontSize: 13 } },
@@ -598,19 +614,16 @@ window.__ModuleLoader__.load({
                 onChange: (e) => run({ action: 'selfEdit', selfEdit: Object.assign({}, selfEdit, { [k]: e.target.value }) }),
                 style: input,
               }, MODES.map(([v, label]) => h('option', { key: v, value: v }, label))),
+              h('span', { style: Object.assign({ flex: 1, minWidth: 150 }, hint) },
+                k === 'persona'
+                  ? '只能追加一句（≤200 字），24 小时最多生效一次'
+                  : k === 'bias'
+                    ? '一次只挪一格，且库里至少 3 条记忆'
+                    : '一次只能换相邻档，且库里至少 3 条记忆'),
             )),
-          d.persona.proposal
-            ? h('div', { style: { marginTop: 10, padding: 10, border: '1px solid ' + C.line, borderRadius: 8 } },
-                h('div', { style: { fontWeight: 600, fontSize: 13 } }, '待审提案：' + d.persona.proposal.target),
-                h('div', { style: Object.assign({ margin: '4px 0' }, hint) }, d.persona.proposal.reason || '（无理由）'),
-                h('pre', { style: { whiteSpace: 'pre-wrap', fontSize: 12, margin: '6px 0' } },
-                  typeof d.persona.proposal.value === 'string'
-                    ? d.persona.proposal.value
-                    : JSON.stringify(d.persona.proposal.value)),
-                h(Grid, null,
-                  h(Btn, { primary: true, disabled: busy, onClick: () => run({ action: 'proposal', decision: 'accept' }) }, '接受'),
-                  h(Btn, { disabled: busy, onClick: () => run({ action: 'proposal', decision: 'reject' }) }, '拒绝'),
-                ))
+          ['persona', 'bias', 'eagerness'].some((k) => (selfEdit[k] || 'off') === 'auto')
+            ? h('div', { style: { fontSize: 12, color: C.warn, marginTop: 4 } },
+                '自主 = 交出修改权，同一项 24 小时最多一次，改动都可在下面「历史记录」里回滚；建议先跑一段时间「提案」。')
             : null,
           d.persona.history && d.persona.history.length
             ? h('details', { style: { marginTop: 10 } },

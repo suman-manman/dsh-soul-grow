@@ -114,7 +114,7 @@ DSH → 插件页 → 添加插件 → 选 `.tgz` 文件。
 ## 开发
 
 ```bash
-node selftest.mjs      # 193 项自测，全过再提交
+node selftest.mjs      # 205 项自测，全过再提交
 ```
 
 零第三方依赖；改完跑自测即可。发布到 npm 时注意：本地 `package.json` 的 `name` 是 `soul-grow`（链接安装用），发布包必须是 `dsh-soul-grow`，`cordis.patch.yml` 里的 `name` 也要跟着改。

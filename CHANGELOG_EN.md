@@ -2,6 +2,18 @@
 
 > The authoritative changelog is the Chinese [CHANGELOG.md](./CHANGELOG.md).
 
+## 2.4.0 — 2026-12-05
+
+- **Self-edit now actually happens**: previously the model had permission but no trigger. The system prompt now injects a "self-edit" section whenever any permission is on — only when the user explicitly asks, when the same preference has been confirmed twice with at least two supporting memories, or when the same thing has been corrected three times; one-off complaints only get a note. Small steps only.
+- **Hard gates**: `reason` must cite a memory id or the user’s own words; persona edits may only append (≤200 chars); bias moves ±1 per edit; eagerness can only move to an adjacent level; bias/eagerness edits need at least 3 memories in the library; auto mode allows one change per target per 24h. Rejections return `need-reason` / `need-evidence` / `too-large` / `too-frequent`.
+- **UI**: each permission dropdown explains when it will act, auto mode shows a warning, and pending proposals moved to the top of the page.
+- Self-test: **205 checks**.
+
+## 2.3.1 — 2026-12-05
+
+- **Deleting a session now deletes its data**: instead of moving the library to `.removed-<timestamp>/`, the library folder is removed outright (notes, persona cards, index and trash included). If the folder is locked, it falls back to the old `.removed-` rename and retries on the next sync. Group members keep their shared library; only the deleted session is unbound.
+- **Test isolation**: the self-test points `DSH_HOME` at `.selftest` and cleans the default data folder, so tests never write into the real library path.
+
 ## 2.3.0 — 2026-12-05
 
 **One library per memory folder** — a single agent or an agent group owns one library, with the internal layout unchanged (`notes/`, `.deleted/`, `.index/`, plus `personal/`).

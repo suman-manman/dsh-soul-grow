@@ -8,6 +8,8 @@ import { apply } from './index.js'
 // 测试目录跟着插件目录走，换机器 / 换路径都不用改
 const DIR = join(fileURLToPath(new URL('.', import.meta.url)), '.selftest')
 mkdirSync(DIR, { recursive: true })
+// 关键隔离：默认 DSH_HOME 指到测试目录，任何"默认路径"都不会落到真实记忆库
+process.env.DSH_HOME = DIR
 const STATE = DIR + '/.test-state.json'
 const LOGS = DIR + '/.test-logs'
 const EXT = DIR + '/.test-ext'
@@ -130,6 +132,9 @@ const reset = () => {
   if (existsSync(HOME_T)) rmSync(HOME_T, { recursive: true, force: true })
   const BK_T = DIR + '/.test-backup'
   if (existsSync(BK_T)) rmSync(BK_T, { recursive: true, force: true })
+  // DSH_HOME 指到测试目录后，默认数据目录也在里面，一并清掉
+  const DEF_HOME = DIR + '/soul-grow'
+  if (existsSync(DEF_HOME)) rmSync(DEF_HOME, { recursive: true, force: true })
   // 搬家时改名的旧库备份（.test-lib.old-*）也一并清掉
   try {
     for (const name of readdirSync(DIR)) {
@@ -249,14 +254,28 @@ await trimApp.post({ action: 'add', note: '第二条', type: 'fact', importance:
 const trimmed = await trimApp.post({ action: 'add', note: '第三条', type: 'fact', importance: 5 })
 check('超过条数上限自动淘汰', trimmed.memory.notes.length === 2, JSON.stringify(trimmed.memory.notes.map((n) => n.text)))
 
-// ---------- E. autonomy ----------
+// ---------- E. autonomy（自改：触发条件 + 硬门槛）----------
 reset()
 const auto = boot()
 const denied = await auto.evolve({ target: 'persona', value: '新的人格文本' })
 check('未授权时拒绝修改', denied.ok === false && denied.reason === 'not-allowed', JSON.stringify(denied))
+check('未授权时提示词不写自改', !auto.text().includes('关于自改'))
+
+// 改偏向/积极度需要素材：先攒 3 条记忆
+const e1 = await auto.post({ action: 'add', note: '主人要结论先行，不喜欢绕', type: 'preference', importance: 3 })
+await auto.post({ action: 'add', note: '主人喜欢短句', type: 'preference', importance: 3 })
+await auto.post({ action: 'add', note: '主人晚上在线', type: 'fact', importance: 2 })
+const noteId = e1.memory.notes[0].id
 
 await auto.post({ action: 'selfEdit', selfEdit: { persona: 'propose', bias: 'off', eagerness: 'off' } })
-const proposed = await auto.evolve({ target: 'persona', value: '更简洁的人格', reason: '想少说两句' })
+check('授权后提示词写清自改时机', auto.text().includes('关于自改') && auto.text().includes('只记记忆'))
+
+const noReason = await auto.evolve({ target: 'persona', value: '更简洁的人格' })
+check('无理由被拒', noReason.ok === false && noReason.reason === 'need-reason', JSON.stringify(noReason))
+const weak = await auto.evolve({ target: 'persona', value: '更简洁的人格', reason: '想少说两句' })
+check('理由缺证据被拒', weak.ok === false && weak.reason === 'need-evidence', JSON.stringify(weak))
+
+const proposed = await auto.evolve({ target: 'persona', value: '更简洁的人格', reason: '记忆 ' + noteId + ' 说主人要结论先行' })
 check('提案模式写入提案', proposed.ok === true && proposed.mode === 'propose', JSON.stringify(proposed))
 let snap = await auto.post({ action: 'eagerness', value: 'middle' })
 check('提案出现在快照里', snap.persona.proposal && snap.persona.proposal.target === 'persona')
@@ -266,21 +285,60 @@ check('接受提案后人格生效', snap.persona.current === '更简洁的人�
 check('接受提案后写历史', snap.persona.history.length === 1 && snap.persona.proposal === null)
 check('新人格进入提示词', auto.text().includes('更简洁的人格'))
 
+// 小步：人格只能追加
+const rewrite = await auto.evolve({ target: 'persona', value: '完全不同的人格', reason: '记忆 ' + noteId + ' 说要短' })
+check('人格不能整段重写', rewrite.ok === false && rewrite.reason === 'too-large', JSON.stringify(rewrite))
+const bigAdd = await auto.evolve({
+  target: 'persona',
+  value: '更简洁的人格' + 'x'.repeat(201),
+  reason: '记忆 ' + noteId + ' 说要短',
+})
+check('人格追加超 200 字被拒', bigAdd.ok === false && bigAdd.reason === 'too-large')
+const appended = await auto.evolve({
+  target: 'persona',
+  value: '更简洁的人格。再加一句：少用感叹号。',
+  reason: '记忆 ' + noteId + ' 说要短',
+})
+check('人格可以追加一句', appended.ok === true, JSON.stringify(appended))
+
+// 自主档：相邻档、冷却、幅度
 await auto.post({ action: 'selfEdit', selfEdit: { persona: 'auto', bias: 'auto', eagerness: 'auto' } })
-const direct = await auto.evolve({ target: 'eagerness', value: 'high', reason: '想多记点' })
-check('自主模式直接生效', direct.ok === true && direct.mode === 'auto')
-snap = await auto.post({ action: 'eagerness', value: 'high' })
-check('自主修改已落盘', snap.memory.eagerness === 'high')
+const direct = await auto.evolve({ target: 'eagerness', value: 'max', reason: '记忆 ' + noteId + ' 显示喜欢短句，想少记点' })
+check('自主模式直接生效', direct.ok === true && direct.mode === 'auto', JSON.stringify(direct))
+snap = await auto.post({ action: 'eagerness', value: 'max' })
+check('自主修改已落盘', snap.memory.eagerness === 'max')
+const freq = await auto.evolve({ target: 'eagerness', value: 'high', reason: '记忆 ' + noteId + ' 又想多记点' })
+check('同一目标 24 小时内冷却', freq.ok === false && freq.reason === 'too-frequent', JSON.stringify(freq))
+
+const jump = await auto.evolve({
+  target: 'bias',
+  value: { fact: 0, preference: 3, event: 1, agreement: 2, self: 1 },
+  reason: '记忆 ' + noteId + ' 说事实不重要',
+})
+check('偏向一次只能挪一格', jump.ok === false && jump.reason === 'too-large', JSON.stringify(jump))
+const badBias = await auto.evolve({ target: 'bias', value: { fact: 'x' } })
+check('偏向非法值被拒', badBias.ok === false && badBias.reason === 'bad-value')
+const biasOk = await auto.evolve({
+  target: 'bias',
+  value: { fact: 1, preference: 3, event: 1, agreement: 2, self: 1 },
+  reason: '记忆 ' + noteId + ' 说事实不重要',
+})
+check('偏向可小幅修改', biasOk.ok === true, JSON.stringify(biasOk))
 
 const longText = 'x'.repeat(1300)
 const tooLong = await auto.evolve({ target: 'persona', value: longText })
 check('人格长度上限', tooLong.ok === false && tooLong.reason === 'bad-length', JSON.stringify(tooLong))
 
-const badBias = await auto.evolve({ target: 'bias', value: { fact: 'x' } })
-check('偏向非法值被拒', badBias.ok === false && badBias.reason === 'bad-value')
-
-const biasOk = await auto.evolve({ target: 'bias', value: { fact: 1, preference: 3, event: 2, agreement: 3, self: 0 } })
-check('偏向可自主修改', biasOk.ok === true)
+// 素材不足：全新实例没有记忆，不能改偏向
+reset()
+const thin = boot()
+await thin.post({ action: 'selfEdit', selfEdit: { persona: 'off', bias: 'auto', eagerness: 'off' } })
+const noMaterial = await thin.evolve({
+  target: 'bias',
+  value: { fact: 1, preference: 2, event: 1, agreement: 2, self: 1 },
+  reason: '记忆 U-2026-12-01-10-00-0001 说事实不重要',
+})
+check('素材不足时拒绝改偏向', noMaterial.ok === false && noMaterial.reason === 'need-evidence', JSON.stringify(noMaterial))
 
 // ---------- F. API surface ----------
 reset()
@@ -317,8 +375,10 @@ check('准则进入提示词', api.text('s1').includes('不要记录情绪'))
 
 // rollback
 await api.post({ action: 'selfEdit', selfEdit: { persona: 'auto', bias: 'off', eagerness: 'off' } })
-await api.evolve({ target: 'persona', value: '临时人格', reason: '测试' })
+const evo = await api.evolve({ target: 'persona', value: '临时人格', reason: '用户原话说「测试一下回滚」' })
+check('自主自改成功并写历史', evo.ok === true && evo.mode === 'auto', JSON.stringify(evo))
 let s2 = await api.post({ action: 'eagerness', value: 'middle' })
+check('历史里有这次自改', s2.persona.history.length >= 1, String(s2.persona.history.length))
 const idx = s2.persona.history.length - 1
 s2 = await api.post({ action: 'rollback', index: idx })
 check('历史回滚恢复原人格', s2.persona.current !== '临时人格', s2.persona.current)
@@ -766,7 +826,7 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
     const pr = await su.post({ action: 'sessions.sync', sessions: [{ id: 'session-arch', title: '归档的会话' }] })
     check('同步：真删的会话被解绑', ((pr.sync && pr.sync.pruned) || []).length === 1, JSON.stringify(pr.sync))
     check('同步：已经没有旧灵魂', !(pr.souls || []).some((s) => s.name === '新名字'), JSON.stringify((pr.souls || []).map((s) => s.name)))
-    check('同步：记忆库移进 .removed', !existsSync(join(LIB, '新名字')) && readdirSync(LIB).some((d) => d.startsWith('.removed-')), JSON.stringify(readdirSync(LIB)))
+    check('同步：记忆库目录被直接删除', !existsSync(join(LIB, '新名字')) && !readdirSync(LIB).some((d) => d.startsWith('.removed-')), JSON.stringify(readdirSync(LIB)))
     check('同步：引擎仍有可用灵魂', (pr.souls || []).length >= 1, String((pr.souls || []).length))
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME
