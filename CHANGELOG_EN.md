@@ -2,6 +2,17 @@
 
 > The authoritative changelog is the Chinese [CHANGELOG.md](./CHANGELOG.md).
 
+## 2.5.0 — 2026-12-06
+
+**Experimental: three directions validated in soul-core, off by default.**
+
+- New "Experimental" block in settings: master switch + links / educate / heartbeat toggles, marked experimental and unstable.
+- **Links**: when composing, pull in 1–2 related memories by character-bigram similarity (in memory only; no writes, no change to the recall algorithm).
+- **Educate**: agreements / self-knowledge / owner rules become hard constraints in the system prompt, plus a "how to use memories" section.
+- **Heartbeat**: a manual tidy-up that writes a diary to `logs/diary-YYYY-MM.md` (logs only; memories untouched).
+- **Off by default; when off, behaviour is identical to 2.4.0**: no extra prompt text, no file writes, no data changes. Export a persona pack before turning it on.
+- Self-test: **217 checks** (12 new experimental checks, including "prompt unchanged when off").
+
 ## 2.4.0 — 2026-12-05
 
 - **Self-edit now actually happens**: previously the model had permission but no trigger. The system prompt now injects a "self-edit" section whenever any permission is on — only when the user explicitly asks, when the same preference has been confirmed twice with at least two supporting memories, or when the same thing has been corrected three times; one-off complaints only get a note. Small steps only.

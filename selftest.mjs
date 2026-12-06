@@ -1,6 +1,7 @@
 // Unit test for dsh-soul-grow v2: migration, memory engine, decay, bias, autonomy, API, storage.
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { apply } from './index.js'
@@ -938,6 +939,52 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
   check('源码全部是合法 UTF-8', invalid.length === 0, JSON.stringify(invalid))
   check('package.json 首字符是 {', readFileSync(join(ROOT, 'package.json'), 'utf8').charAt(0) === '{')
   check('cordis.patch.yml 首字符是 -', readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8').trimStart().charAt(0) === '-')
+}
+
+// ---------- N. 实验性功能（默认关） ----------
+{
+  console.log('\n--- N. 实验性功能 ---')
+  const { normalizeExperimental, buildLinks, relatedNotes, composeEducation, tickDiary } = await import('./experimental.js')
+  const ex = normalizeExperimental(undefined)
+  check('实验功能默认关闭', ex.enabled === false && ex.links === true && ex.educate === true)
+  check('实验开关保留布尔值', normalizeExperimental({ enabled: true, links: false }).enabled === true)
+
+  const a = { id: 'a1', type: 'preference', text: '主人喜欢短句，说话别啰嗦', createdAt: new Date().toISOString() }
+  const b = { id: 'b1', type: 'preference', text: '主人喜欢短句，说话别啰嗦呀', createdAt: new Date().toISOString() }
+  const c = { id: 'c1', type: 'fact', text: '服务器在 D 盘', createdAt: new Date().toISOString() }
+  const links = buildLinks([a, b, c])
+  check('联想图给相似记忆连边', (links.get('a1') || []).some((x) => x.to === 'b1'), JSON.stringify(links.get('a1')))
+  const rel = relatedNotes([a, b, c], ['a1'], { limit: 2 })
+  check('相关记忆捞得到', rel.length >= 1 && rel[0].note.id === 'b1', JSON.stringify(rel.map((x) => x.note.id)))
+
+  const edu = composeEducation(
+    [
+      { id: 'e1', type: 'agreement', text: '以后别叫我老大，叫主人' },
+      { id: 'e2', type: 'self', text: '我是桌面上的小女仆' },
+      { id: 'e3', type: 'preference', text: '喜欢短句' },
+    ],
+    { userRules: '不许动手机' },
+  )
+  const eduText = edu.join('\n')
+  check('教育段含主人准则', eduText.includes('不许动手机'))
+  check('教育段含约定与自我', eduText.includes('约定') && eduText.includes('你对自己的认识'))
+  check('教育段含记忆怎么用', eduText.includes('你记得的事该怎么用'))
+
+  const logs = mkdtempSync(join(tmpdir(), 'soul-grow-exp-'))
+  const r = tickDiary({ auditDir: logs }, [a, b, c], {})
+  check('心跳写了日记', !!r.diary && existsSync(r.diary), String(r.diary))
+  check('心跳统计相似对', r.similar >= 1, String(r.similar))
+  rmSync(logs, { recursive: true, force: true })
+
+  // 提示词层：关闭时与稳定版一致，开启后追加教育段
+  reset()
+  const exp = boot()
+  await exp.post({ action: 'add', note: '以后别叫我老大，叫主人', type: 'agreement', importance: 5 })
+  check('实验关闭时不追加教育段', !exp.text().includes('约定（主人明确要求过的'))
+  await exp.post({ action: 'experimental', experimental: { enabled: true, links: true, educate: true, heartbeat: false } })
+  check('实验开启后追加教育段', exp.text().includes('约定（主人明确要求过的'))
+  const snap = await exp.post({ action: 'experimental.tick' })
+  check('实验心跳接口可用', !!(snap.tick && snap.tick.diary), JSON.stringify(snap.tick || null).slice(0, 60))
 }
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)

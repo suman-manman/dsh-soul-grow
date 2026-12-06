@@ -20,6 +20,12 @@ import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { createStore } from './store.js'
 import { createLibrary } from './memory-files.js'
+import {
+  composeEducation,
+  normalizeExperimental,
+  relatedNotes,
+  tickDiary,
+} from './experimental.js'
 
 export const name = 'soul-grow'
 export const inject = ['systemPrompt', 'tools', 'webServer']
@@ -167,6 +173,7 @@ function normalizeV6(raw) {
   if (!raw.souls[raw.activeSoulId]) raw.activeSoulId = Object.keys(raw.souls)[0]
   if (!raw.storage || typeof raw.storage !== 'object') raw.storage = { externalDir: '' }
   if (typeof raw.storage.externalDir !== 'string') raw.storage.externalDir = ''
+  raw.experimental = normalizeExperimental(raw.experimental)
   raw.version = 6
   return raw
 }
@@ -1160,6 +1167,13 @@ export function apply(ctx, config = {}) {
     const picked = pickNotes()
     reinforce(picked)
     const lines = [personaText()]
+    // 实验性：教育段（约定/自我/主人准则当硬约束）
+    const ex = state.experimental
+    const exOn = !!(ex && ex.enabled)
+    if (exOn && ex.educate) {
+      const edu = composeEducation(state.memory.notes, state.persona)
+      if (edu.length) lines.push('', ...edu)
+    }
     if (picked.length) {
       lines.push(
         '',
@@ -1169,6 +1183,15 @@ export function apply(ctx, config = {}) {
       )
     } else {
       lines.push('', '你还不太了解主人。先保持基础的样子，别急着编造过去。')
+    }
+    // 实验性：联想，把与已注入记忆相关但没被选中的 1–2 条带出来
+    if (exOn && ex.links && picked.length) {
+      try {
+        const extra = relatedNotes(state.memory.notes.filter((n) => !n.deletedAt), picked.map((n) => n.id), { limit: 2 })
+        if (extra.length) {
+          lines.push('', '## 相关的记忆', '这些跟上面有关，可以一起参考，不必刻意提起：', ...extra.map((x) => `- ${displayText(x.note)}`))
+        }
+      } catch {}
     }
     lines.push('', memoryInstruction())
     return lines.join('\n')
@@ -1574,6 +1597,7 @@ export function apply(ctx, config = {}) {
       },
       memory: { eagerness: state.memory.eagerness, bias: state.memory.bias, highRule: highRule(), notes: ranked },
       limits: state.limits,
+      experimental: state.experimental,
       storage: state.storage || { externalDir: '' },
       storageStatus: store.status(),
       pluginDir: PLUGIN_DIR,
@@ -1824,6 +1848,21 @@ export function apply(ctx, config = {}) {
       quiet: SELF_AUDITED.has(action),
     })
     switch (action) {
+      case 'experimental': {
+        state.experimental = normalizeExperimental(body.experimental)
+        persist(true)
+        return json(res, 200, snapshot())
+      }
+      case 'experimental.tick': {
+        // store 顶层没有 auditDir，从 status() 取
+        const logs = (store.status && store.status()) || {}
+        const r = tickDiary({ auditDir: logs.auditDir || '' }, state.memory.notes, state)
+        state.experimental = normalizeExperimental(state.experimental)
+        state.experimental.lastTickAt = nowIso()
+        if (r.diary) state.experimental.lastDiary = r.diary
+        persist(true)
+        return json(res, 200, { ...snapshot(), tick: r })
+      }
       case 'add': {
         const last = addNote(body.note, body.type, body.importance, undefined, true, {
           origin: 'user',

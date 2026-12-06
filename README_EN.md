@@ -95,10 +95,21 @@ Settings → page 2 → *Storage & backup*:
 - Full reset: export a persona pack first, then delete that folder;
 - Back to JSON backend: Memory library → *Switch back to JSON mode*.
 
+## Experimental (unstable, off by default)
+
+Three directions ported from soul-core, each behind its own toggle in Settings → Experimental:
+
+- **Links** — compose 1–2 related memories by similarity.
+- **Educate** — agreements / self-knowledge / owner rules as hard constraints.
+- **Heartbeat** — manual tidy-up that writes `logs/diary-YYYY-MM.md`.
+
+Off by default; when off, behaviour is identical to 2.4.0 (no prompt text, no writes, no data changes).
+Export a persona pack before enabling.
+
 ## Development
 
 ```bash
-node selftest.mjs      # 205 checks, all must pass
+node selftest.mjs      # 217 checks, all must pass
 ```
 
 Zero third-party dependencies. When publishing to npm, note that `package.json`'s `name` is `soul-grow` locally (link install), while the published package must be `dsh-soul-grow`; the `name` in `cordis.patch.yml` must be updated too.

@@ -1,4 +1,4 @@
-# soul-grow v2.4.0 · Settings guide (English)
+# soul-grow v2.5.0 · Settings guide (English)
 
 > Ships with the release package. The same notes are available inline in the settings panel.
 
@@ -30,6 +30,8 @@
   - **Full backup** — copies config + the whole library into `soul-grow-backup-<timestamp>\` for offline archiving.
   - **Library migration** — copy → verify count → switch → old folder renamed and kept; failure leaves the original untouched.
   - **Persona pack** — export `.dshpersona` (includes memories); importing `persona.json` replaces only the persona; ⚠ importing `.dshpersona` replaces everything, export first.
+
+- **Experimental (unstable, off by default)** — master switch plus links / educate / heartbeat. When off, identical to 2.4.0. Export a persona pack before enabling.
 
 ## Logs
 

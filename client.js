@@ -1048,6 +1048,41 @@ window.__ModuleLoader__.load({
           d.exported ? h('div', { style: Object.assign({ marginTop: 6 }, hint) }, '已导出：' + d.exported) : null,
         ),
 
+        // 5.6 实验性功能（默认关，标注不稳定）
+        h(Sec, {
+          title: '实验性功能（不稳定）',
+          hint: '这些是从 soul-core 移植过来的验证方向，目前处于实验性验证阶段，默认关闭。开启前建议先导出一份人格包；出现异常先关掉总开关即可回到稳定行为。',
+        },
+          h(Grid, null,
+            h('span', { style: { fontSize: 13, fontWeight: 600 } }, '总开关'),
+            h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 } },
+              h('input', {
+                type: 'checkbox',
+                checked: !!(d.experimental && d.experimental.enabled),
+                onChange: (e) => run({ action: 'experimental', experimental: Object.assign({}, d.experimental || {}, { enabled: e.target.checked }) }),
+              }),
+              '开启实验性增强',
+            ),
+          ),
+          h('div', { style: hint }, '关闭时与稳定版完全一致：不追加提示词、不写任何文件、不改任何数据。'),
+          ['links', 'educate', 'heartbeat'].map((k) =>
+            h('label', { key: k, style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, marginTop: 6 } },
+              h('input', {
+                type: 'checkbox',
+                checked: !!(d.experimental && d.experimental[k]),
+                onChange: (e) => run({ action: 'experimental', experimental: Object.assign({}, d.experimental || {}, { [k]: e.target.checked }) }),
+              }),
+              k === 'links' ? '联想：注入时带出 1–2 条相关记忆'
+                : k === 'educate' ? '教育：约定 / 自我 / 主人准则当硬约束'
+                  : '心跳：手动整理并写日记（只写日志，不动记忆）',
+            ),
+          ),
+          h(Grid, { style: { marginTop: 10 } },
+            h(Btn, { disabled: busy || !(d.experimental && d.experimental.enabled), onClick: () => run({ action: 'experimental.tick' }) }, '跑一次心跳'),
+            h('span', { style: hint }, d.experimental && d.experimental.lastDiary ? '上次日记：' + d.experimental.lastDiary : '还没跑过心跳'),
+          ),
+        ),
+
         h('div', { style: hint }, '状态文件：' + d.file + '（当前 ' + ((d.memory && d.memory.notes ? d.memory.notes.length : 0)) + ' 条记忆在内存）'),
         msg ? h('div', { style: { fontSize: 12, color: C.warn, marginTop: 6 } }, msg) : null,
         )
