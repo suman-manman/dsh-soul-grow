@@ -55,7 +55,7 @@ Settings → page 2 → *Storage & backup*:
 ## 6. Self-test
 
 ```bash
-node selftest.mjs      # 217 checks
+node selftest.mjs      # 193 checks
 ```
 
 ## 7. License

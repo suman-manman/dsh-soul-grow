@@ -2,16 +2,15 @@
 
 > The authoritative changelog is the Chinese [CHANGELOG.md](./CHANGELOG.md).
 
-## 2.5.0 — 2026-12-06
+## 2.4-r1 — 2026-12-12
 
-**Experimental: three directions validated in soul-core, off by default.**
+**Single-session edition**: based on 2.4.0, groups are gone and each settings page belongs to one session.
 
-- New "Experimental" block in settings: master switch + links / educate / heartbeat toggles, marked experimental and unstable.
-- **Links**: when composing, pull in 1–2 related memories by character-bigram similarity (in memory only; no writes, no change to the recall algorithm).
-- **Educate**: agreements / self-knowledge / owner rules become hard constraints in the system prompt, plus a "how to use memories" section.
-- **Heartbeat**: a manual tidy-up that writes a diary to `logs/diary-YYYY-MM.md` (logs only; memories untouched).
-- **Off by default; when off, behaviour is identical to 2.4.0**: no extra prompt text, no file writes, no data changes. Export a persona pack before turning it on.
-- Self-test: **217 checks** (12 new experimental checks, including "prompt unchanged when off").
+- Page 2 acts on the current session only: no in-group member switcher, no shared-library hints.
+- Page 1 is single-select: tick one session to open its settings; no more multi-select grouping.
+- **All grouping features removed**: group list, group, rename, remove, dissolve, shared memory and their docs. Old grouped data still loads and is shown per session.
+- **Library migration is per-library**: moves only the current session library, layout `<root>/<session 的记忆>/`; other libraries and the root stay put. The new parent is stored in `state.storage.folderRoots` and survives restarts.
+- Self-test: 193 checks (group tests removed, single-library migration tests added).
 
 ## 2.4.0 — 2026-12-05
 

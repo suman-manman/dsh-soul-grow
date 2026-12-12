@@ -1,5 +1,5 @@
 // Settings page for dsh-soul-grow v2.3: 两页结构
-//   第一页：选择更改项（单智能体 / 智能体组）
+//   第一页：选择会话（一个会话就是一个智能体）
 //   第二页：基础记忆 / 基础性格 / 记忆调节 / 记忆 / 存储位置
 window.__ModuleLoader__.load({
   id: 'soul-grow',
@@ -249,11 +249,6 @@ window.__ModuleLoader__.load({
       const soulOf = (sid) => souls.find((s) => (s.sessions || []).includes(sid)) || null
       const activeSoul = souls.find((s) => s.id === d.activeSoulId) || souls[0]
       const activeFolder = activeSoul ? folders.find((f) => f.id === activeSoul.folderId) : null
-      const groupMates = activeFolder ? souls.filter((s) => s.folderId === activeFolder.id) : []
-      const groups = folders
-        .map((f) => ({ folder: f, members: souls.filter((s) => s.folderId === f.id && (s.sessions || []).length) }))
-        .filter((g) => g.members.length > 1)
-      const groupedSoulIds = new Set(groups.flatMap((g) => g.members.map((m) => m.id)))
 
       // 第一页按「会话标题」显示对象，第二页顶部和记忆库名都跟着它，三处叫法保持一致
       const titleOfSoul = (soul) => {
@@ -281,27 +276,20 @@ window.__ModuleLoader__.load({
 
       const confirmPick = () => {
         if (!pickedSessions.length) return
-        setMsg('')
-        const titles = pickedSessions.map((id) => {
-          const s = sessions.find((x) => x.id === id)
-          return s ? s.title : ''
-        })
-        if (pickedSessions.length === 1) {
-          run({ action: 'soul.ensure', sessionId: pickedSessions[0], sessionTitle: titles[0] }).then(() => {
-            setPickedSessions([])
-            setPage('detail')
-          })
-        } else {
-          run({ action: 'soul.group', sessionIds: pickedSessions, sessionTitles: titles }).then(() => {
-            setPickedSessions([])
-            setPage('detail')
-          })
+        if (pickedSessions.length > 1) {
+          setMsg('一次只能进一个会话；请只勾选一个')
+          return
         }
+        setMsg('')
+        const s = sessions.find((x) => x.id === pickedSessions[0])
+        run({ action: 'soul.ensure', sessionId: pickedSessions[0], sessionTitle: s ? s.title : '' }).then(() => {
+          setPickedSessions([])
+          setPage('detail')
+        })
       }
 
       const sessionRow = (s) => {
         const soul = soulOf(s.id)
-        const inGroup = soul && groupedSoulIds.has(soul.id)
         return h(Grid, { key: s.id, style: { marginBottom: 6 } },
           h('input', {
             type: 'checkbox',
@@ -312,14 +300,13 @@ window.__ModuleLoader__.load({
           h(Btn, { primary: !!(soul && soul.id === d.activeSoulId), onClick: () => openSession(s.id) },
             s.title + (soul && soul.id === d.activeSoulId ? '（当前）' : '')),
           h('span', { style: hint }, (soul ? soul.notes : 0) + ' 条记忆'),
-          inGroup ? h('span', { style: Object.assign({}, hint, { color: C.warn }) }, '组内共享') : null,
         )
       }
 
       const pageList = h(
         'div',
         null,
-        h(Sec, { title: '选择设置项', hint: '每个会话就是一个智能体；选 1 个进设置，选 2 个以上点「确定」自动成组（组内共用记忆）。' },
+        h(Sec, { title: '选择设置项', hint: '每个会话就是一个智能体；勾一个会话（或直接点会话名）进入设置，只影响它自己。' },
           h('div', { style: { fontWeight: 600, fontSize: 13, marginBottom: 6 } }, '智能体（会话）'),
           souls.filter((s) => !(s.sessions || []).length && s.notes > 0).map((s) =>
             h(Grid, { key: 'u-' + s.id, style: { marginBottom: 6 } },
@@ -353,82 +340,14 @@ window.__ModuleLoader__.load({
                   '已归档会话（' + archivedList.length + '）'),
                 archivedList.map(sessionRow)),
           h(Grid, { style: { marginTop: 8 } },
-            h(Btn, { primary: true, disabled: busy || pickedSessions.length === 0, onClick: confirmPick }, '确定'),
+            h(Btn, { primary: true, disabled: busy || pickedSessions.length !== 1, onClick: confirmPick }, '进入设置'),
             h('span', { style: hint },
               pickedSessions.length === 0
-                ? '选 1 个 = 单会话；选 2 个以上 = 自动成组'
+                ? '勾一个会话，或直接点会话名进入'
                 : pickedSessions.length === 1
-                  ? '将进入这个会话的设置'
-                  : '将把这 ' + pickedSessions.length + ' 个会话组成一个组'),
+                  ? '将进入这个会话的设置（只影响这一个会话）'
+                  : '一次只能进一个会话'),
           ),
-
-          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '智能体组'),
-          groups.length === 0
-            ? h('div', { style: Object.assign({ marginBottom: 6 }, hint) }, '还没有组。勾 2 个以上会话点「确定」就能成组。')
-            : groups.map((g) => {
-                const members = g.members.map((m) => {
-                  const sid = (m.sessions || [])[0]
-                  const s = sessions.find((x) => x.id === sid)
-                  return { soul: m, sid: sid, name: s ? s.title : m.name }
-                })
-                return h('div', { key: g.folder.id, style: { marginBottom: 10 } },
-                  h(Grid, null,
-                    h(Btn, { onClick: () => openSession(members[0].sid) }, g.folder.name),
-                    h('span', { style: hint }, g.members.length + ' 个会话 · ' + g.folder.notes + ' 条共享记忆'),
-                    h(Btn, {
-                      disabled: busy,
-                      onClick: () => {
-                        setRenamingFolder(g.folder.id)
-                        setRenameName(g.folder.name)
-                        setConfirmDisband('')
-                      },
-                    }, '改名'),
-                    confirmDisband === g.folder.id
-                      ? h(Btn, {
-                          disabled: busy,
-                          onClick: () => {
-                            run({ action: 'group.dissolve', folderId: g.folder.id }).then(() => {
-                              setConfirmDisband('')
-                              setRenamingFolder('')
-                            })
-                          },
-                        }, '确认解散')
-                      : h(Btn, {
-                          disabled: busy,
-                          onClick: () => {
-                            setConfirmDisband(g.folder.id)
-                            setRenamingFolder('')
-                          },
-                        }, '解散'),
-                  ),
-                  renamingFolder === g.folder.id
-                    ? h(Grid, { style: { marginTop: 6 } },
-                        h('input', {
-                          value: renameName,
-                          onChange: (e) => setRenameName(e.target.value),
-                          style: Object.assign({}, input, { minWidth: 160 }),
-                        }),
-                        h(Btn, {
-                          primary: true,
-                          disabled: busy || !renameName.trim(),
-                          onClick: () =>
-                            run({ action: 'folder.rename', id: g.folder.id, name: renameName.trim() }).then(() =>
-                              setRenamingFolder(''),
-                            ),
-                        }, '保存'),
-                        h(Btn, { onClick: () => setRenamingFolder('') }, '取消'),
-                      )
-                    : null,
-                  h('div', { style: { marginTop: 6 } },
-                    members.map((m) =>
-                      h(Grid, { key: m.sid, style: { marginBottom: 4 } },
-                        h('span', { style: hint }, '· ' + m.name),
-                        h(Btn, { disabled: busy, onClick: () => run({ action: 'soul.ungroup', sessionId: m.sid }) }, '移出'),
-                      ),
-                    ),
-                  ),
-                )
-              }),
         ),
       )
 
@@ -439,11 +358,6 @@ window.__ModuleLoader__.load({
         h(Grid, { style: { marginBottom: 12 } },
           h(Btn, { onClick: () => { setPage('list'); setMsg('') } }, '← 返回'),
           h('span', { style: hint }, activeSoul ? titleOfSoul(activeSoul) : ''),
-          groupMates.length > 1
-            ? h('select', { value: d.activeSoulId, onChange: (e) => run({ action: 'soul.select', id: e.target.value }), style: input },
-                groupMates.map((s) => h('option', { key: s.id, value: s.id }, titleOfSoul(s))))
-            : null,
-          groupMates.length > 1 ? h('span', { style: hint }, '组内共享记忆') : null,
           h(Btn, {
             primary: !!(activeSoul && activeSoul.enabled === false),
             disabled: busy || !activeSoul,
@@ -481,15 +395,12 @@ window.__ModuleLoader__.load({
             h('div', { style: { marginTop: 8, lineHeight: 1.7 } },
 
               h('div', { style: { fontWeight: 600, marginTop: 6 } }, '第一页 · 选择设置项'),
-              h('div', null, '· 选 1 个会话 = 只改这个会话的灵魂；选 2 个以上 = 自动成组，组内共用一个记忆文件夹。'),
+              h('div', null, '· 勾一个会话（或直接点会话名）进入设置；每个会话只改它自己的灵魂与记忆库。'),
               h('div', null, '· 「隐藏已归档会话」默认开启；取消勾选能看到已归档的，归档会话仍可进设置。'),
-              h('div', null, '· 组操作：「改名」只改显示名；「移出」把某个成员拆出去并复制一份记忆（会重新发号）；'),
-              h('div', { color: '#d9534f' }, '  ⚠ 「解散」= 只留第一个成员保留共享记忆，其余成员各拿一个空文件夹，记忆不会跟着走。'),
               h('div', null, '· 「绑到勾选的会话」只对"有记忆但没绑会话"的灵魂有效，绑完不会新建灵魂。'),
 
               h('div', { style: { fontWeight: 600, marginTop: 10 } }, '第二页 · 顶部'),
               h('div', null, '· 「停用 / 启用」：停用后本会话不再注入人格与记忆（模型看不到），但数据一条不删；随时可启用。'),
-              h('div', null, '· 组内有多成员时会多一个下拉框，切换当前编辑哪一个灵魂。'),
 
               h('div', { style: { fontWeight: 600, marginTop: 10 } }, '基础记忆'),
               h('div', null, '· 「基础引导」：人格的种子，写一两句就够，太长的规则应放「基础准则」。留空则用内置默认。'),
@@ -530,7 +441,7 @@ window.__ModuleLoader__.load({
               h('div', null, '· 「配置镜像」：填一个目录（U 盘/另一块盘/网盘同步夹），每次保存把 state.json 镜像一份；只含配置，不含记忆。'),
               h('div', { color: '#d9534f' }, '  ⚠ 多台机器同时改同一份镜像会互相覆盖（最后写入者胜），别两边开着改。'),
               h('div', null, '· 「整机备份」：选个目录点「开始备份」，把 state.json + 整个 memory 复制成「soul-grow-备份-时间戳」文件夹，配置和记忆一起留底。'),
-              h('div', { color: '#d9534f' }, '  ⚠ 「记忆库迁移」是换位置不是备份；旧目录改名保留，新位置在用。'),
+              h('div', { color: '#d9534f' }, '  ⚠ 「记忆库迁移」是换位置不是备份；只搬当前会话这一个库，其他库不动；旧目录改名保留。'),
               h('div', null, '· 「浏览…」调起系统文件夹选择框，选完要再点对应的保存/开始按钮才生效。'),
               h('div', null, '· 「导出人格包」= 人格 + 记忆打包成 .dshpersona，换机器/备份用；「导入」会整体替换当前状态。'),
               h('div', null, '· 每个库里的 personal/<智能体 id>/ 是人格卡：persona.md 给人看，persona.json 可以「导入」——只替换人格，不动记忆。'),
@@ -978,17 +889,20 @@ window.__ModuleLoader__.load({
             '存成「<目标>\\soul-grow-备份-年月日-时分秒\\」，里面有 state.json（配置）和 memory（全部记忆库）。拷到 U 盘或网盘就是完整留底。'),
 
           // 5.4 记忆库迁移
-          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '记忆库迁移（把库挪到别的盘）'),
+          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '记忆库迁移（只搬当前会话的这一个库）'),
           h(Grid, null,
-            h('span', { style: Object.assign({ width: 64 }, hint) }, '原位置'),
+            h('span', { style: Object.assign({ width: 64 }, hint) }, '当前库'),
             h('span', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', color: C.dim, flex: 1, minWidth: 180 } },
-              (d.library && d.library.mode === 'files' && d.library.root) || '（未启用文件模式）'),
+              (() => {
+                const lib = ((d.library && d.library.libraries) || []).find((x) => x.folderId === (activeFolder && activeFolder.id))
+                return lib ? lib.root : '（未启用文件模式）'
+              })()),
           ),
           h(Grid, { style: { marginTop: 6 } },
             h('span', { style: Object.assign({ width: 64 }, hint) }, '目标位置'),
             h('input', {
               value: moveTo,
-              placeholder: '选一个空文件夹，例如 D:\\soul-grow-memory',
+              placeholder: '选一个空文件夹，作为这个会话记忆库的新位置',
               onChange: (e) => setMoveTo(e.target.value),
               style: Object.assign({}, input, { flex: 1, minWidth: 180 }),
             }),
@@ -1008,11 +922,11 @@ window.__ModuleLoader__.load({
               disabled: busy || !moveTo.trim(),
               onClick: () => {
                 const to = moveTo.trim()
-                if (!confirm('把记忆库搬到：\n' + to + '\n\n会先复制并核对条数，成功后才切换；旧目录改名保留、不删除。继续？')) return
+                if (!confirm('把当前会话的记忆库搬到：\n' + to + '\n\n只搬这一个分库，总库和其他会话不动；先复制核对，成功后才切换，旧目录改名保留。继续？')) return
                 setBusy(true)
                 setMsg('')
                 api
-                  .post({ action: 'files.migrate', targetDir: to })
+                  .post({ action: 'files.migrate', targetDir: to, folderId: (activeFolder && activeFolder.id) || '' })
                   .then((nx) => {
                     if (nx && nx.ok) {
                       const m = nx.migration || {}
@@ -1032,7 +946,7 @@ window.__ModuleLoader__.load({
             }, '开始迁移'),
           ),
           h('div', { style: Object.assign({ marginTop: 6 }, hint) },
-            '顺序是：复制 → 核对条数 → 切换配置 → 旧目录改名。中途失败不动原库，原位置照样能用。'),
+            '这里只搬「' + ((activeFolder && activeFolder.name) || '当前会话') + '」这一个库：总库和其他会话的记忆库都不动。顺序是复制 → 核对条数 → 切换 → 旧目录改名。'),
 
           // 5.5 人格包
           h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '人格包（单个人格或整机打包）'),
@@ -1046,41 +960,6 @@ window.__ModuleLoader__.load({
           h('div', { style: Object.assign({ marginTop: 6 }, hint) },
             '「导出人格包」= 配置 + 记忆打成一个 .dshpersona；「导入 persona.json」= 只换人格、不动记忆。导入会整体替换当前状态，导入前先导出一份。'),
           d.exported ? h('div', { style: Object.assign({ marginTop: 6 }, hint) }, '已导出：' + d.exported) : null,
-        ),
-
-        // 5.6 实验性功能（默认关，标注不稳定）
-        h(Sec, {
-          title: '实验性功能（不稳定）',
-          hint: '这些是从 soul-core 移植过来的验证方向，目前处于实验性验证阶段，默认关闭。开启前建议先导出一份人格包；出现异常先关掉总开关即可回到稳定行为。',
-        },
-          h(Grid, null,
-            h('span', { style: { fontSize: 13, fontWeight: 600 } }, '总开关'),
-            h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 } },
-              h('input', {
-                type: 'checkbox',
-                checked: !!(d.experimental && d.experimental.enabled),
-                onChange: (e) => run({ action: 'experimental', experimental: Object.assign({}, d.experimental || {}, { enabled: e.target.checked }) }),
-              }),
-              '开启实验性增强',
-            ),
-          ),
-          h('div', { style: hint }, '关闭时与稳定版完全一致：不追加提示词、不写任何文件、不改任何数据。'),
-          ['links', 'educate', 'heartbeat'].map((k) =>
-            h('label', { key: k, style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, marginTop: 6 } },
-              h('input', {
-                type: 'checkbox',
-                checked: !!(d.experimental && d.experimental[k]),
-                onChange: (e) => run({ action: 'experimental', experimental: Object.assign({}, d.experimental || {}, { [k]: e.target.checked }) }),
-              }),
-              k === 'links' ? '联想：注入时带出 1–2 条相关记忆'
-                : k === 'educate' ? '教育：约定 / 自我 / 主人准则当硬约束'
-                  : '心跳：手动整理并写日记（只写日志，不动记忆）',
-            ),
-          ),
-          h(Grid, { style: { marginTop: 10 } },
-            h(Btn, { disabled: busy || !(d.experimental && d.experimental.enabled), onClick: () => run({ action: 'experimental.tick' }) }, '跑一次心跳'),
-            h('span', { style: hint }, d.experimental && d.experimental.lastDiary ? '上次日记：' + d.experimental.lastDiary : '还没跑过心跳'),
-          ),
         ),
 
         h('div', { style: hint }, '状态文件：' + d.file + '（当前 ' + ((d.memory && d.memory.notes ? d.memory.notes.length : 0)) + ' 条记忆在内存）'),

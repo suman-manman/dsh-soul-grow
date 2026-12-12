@@ -20,12 +20,6 @@ import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { createStore } from './store.js'
 import { createLibrary } from './memory-files.js'
-import {
-  composeEducation,
-  normalizeExperimental,
-  relatedNotes,
-  tickDiary,
-} from './experimental.js'
 
 export const name = 'soul-grow'
 export const inject = ['systemPrompt', 'tools', 'webServer']
@@ -173,7 +167,6 @@ function normalizeV6(raw) {
   if (!raw.souls[raw.activeSoulId]) raw.activeSoulId = Object.keys(raw.souls)[0]
   if (!raw.storage || typeof raw.storage !== 'object') raw.storage = { externalDir: '' }
   if (typeof raw.storage.externalDir !== 'string') raw.storage.externalDir = ''
-  raw.experimental = normalizeExperimental(raw.experimental)
   raw.version = 6
   return raw
 }
@@ -395,7 +388,7 @@ export function apply(ctx, config = {}) {
    */
   function ensureFolderDir(folder) {
     if (!folder) return String('')
-    const root = memoryRoot()
+    const root = folderRootOf(folder)
     const own = folder.dir ? String(folder.dir) : String(folder.id)
     const taken = new Set()
     for (const other of Object.values(state.folders || {})) {
@@ -456,7 +449,8 @@ export function apply(ctx, config = {}) {
     if (!libCache.has(key)) {
       const folder = state.folders && state.folders[key]
       const dir = folder ? ensureFolderDir(folder) : key
-      libCache.set(key, createLibrary({ root: join(memoryRoot(), dir || key) }))
+      const root = folder ? folderRootOf(folder) : memoryRoot()
+      libCache.set(key, createLibrary({ root: join(root, dir || key) }))
     }
     return libCache.get(key)
   }
@@ -499,6 +493,17 @@ export function apply(ctx, config = {}) {
   function memoryRoot() {
     const home = process.env.DSH_HOME || join(homedir(), '.dsh')
     return (state.storage && state.storage.memoryDir) || join(home, 'soul-grow', 'memory')
+  }
+
+  /**
+   * 分库的父目录：默认就是总库根；某个会话的记忆库被单独搬走后，
+   * 在 state.storage.folderRoots[folderId] 里记住它新的父目录。
+   * 结构：<总库>/<会话名 的记忆>/ 或 <自定义父目录>/<会话名 的记忆>/
+   */
+  function folderRootOf(folder) {
+    const roots = (state.storage && state.storage.folderRoots) || {}
+    const custom = folder && roots[folder.id]
+    return custom && typeof custom === 'string' ? custom : memoryRoot()
   }
 
   function filesMode() {
@@ -1167,13 +1172,6 @@ export function apply(ctx, config = {}) {
     const picked = pickNotes()
     reinforce(picked)
     const lines = [personaText()]
-    // 实验性：教育段（约定/自我/主人准则当硬约束）
-    const ex = state.experimental
-    const exOn = !!(ex && ex.enabled)
-    if (exOn && ex.educate) {
-      const edu = composeEducation(state.memory.notes, state.persona)
-      if (edu.length) lines.push('', ...edu)
-    }
     if (picked.length) {
       lines.push(
         '',
@@ -1183,15 +1181,6 @@ export function apply(ctx, config = {}) {
       )
     } else {
       lines.push('', '你还不太了解主人。先保持基础的样子，别急着编造过去。')
-    }
-    // 实验性：联想，把与已注入记忆相关但没被选中的 1–2 条带出来
-    if (exOn && ex.links && picked.length) {
-      try {
-        const extra = relatedNotes(state.memory.notes.filter((n) => !n.deletedAt), picked.map((n) => n.id), { limit: 2 })
-        if (extra.length) {
-          lines.push('', '## 相关的记忆', '这些跟上面有关，可以一起参考，不必刻意提起：', ...extra.map((x) => `- ${displayText(x.note)}`))
-        }
-      } catch {}
     }
     lines.push('', memoryInstruction())
     return lines.join('\n')
@@ -1597,7 +1586,6 @@ export function apply(ctx, config = {}) {
       },
       memory: { eagerness: state.memory.eagerness, bias: state.memory.bias, highRule: highRule(), notes: ranked },
       limits: state.limits,
-      experimental: state.experimental,
       storage: state.storage || { externalDir: '' },
       storageStatus: store.status(),
       pluginDir: PLUGIN_DIR,
@@ -1829,9 +1817,6 @@ export function apply(ctx, config = {}) {
       'soul.create',
       'soul.delete',
       'soul.enable',
-      'soul.group',
-      'soul.ungroup',
-      'group.dissolve',
       'sessions.sync',
     ])
     const brief =
@@ -1848,21 +1833,6 @@ export function apply(ctx, config = {}) {
       quiet: SELF_AUDITED.has(action),
     })
     switch (action) {
-      case 'experimental': {
-        state.experimental = normalizeExperimental(body.experimental)
-        persist(true)
-        return json(res, 200, snapshot())
-      }
-      case 'experimental.tick': {
-        // store 顶层没有 auditDir，从 status() 取
-        const logs = (store.status && store.status()) || {}
-        const r = tickDiary({ auditDir: logs.auditDir || '' }, state.memory.notes, state)
-        state.experimental = normalizeExperimental(state.experimental)
-        state.experimental.lastTickAt = nowIso()
-        if (r.diary) state.experimental.lastDiary = r.diary
-        persist(true)
-        return json(res, 200, { ...snapshot(), tick: r })
-      }
       case 'add': {
         const last = addNote(body.note, body.type, body.importance, undefined, true, {
           origin: 'user',
@@ -1948,38 +1918,44 @@ export function apply(ctx, config = {}) {
         return json(res, 200, { ...snapshot(), rebuilt: entries })
       }
       case 'files.migrate': {
-        // 记忆库搬家：先复制 → 核对条数 → 才切配置；旧目录改名保留，任何一步失败都不动原库
+        // 单库搬家：只搬当前会话这一个分库；总库和其他分库都不动
+        const folderId = String(body.folderId || '')
+        if (!folderId || !state.folders[folderId]) {
+          return json(res, 200, { ok: false, reason: 'no-folder', error: '请从某个会话的设置页发起迁移' })
+        }
+        if (!filesMode()) {
+          return json(res, 200, { ok: false, reason: 'json-mode', error: '当前是 JSON 模式，记忆存在 state.json 里，先切到文件模式再搬' })
+        }
+        const folder = state.folders[folderId]
         const target = typeof body.targetDir === 'string' ? body.targetDir.trim() : ''
         if (!target) return json(res, 200, { ok: false, reason: 'no-target', error: '请先选一个目标文件夹' })
         if (!isAbsolute(target)) {
           return json(res, 200, { ok: false, reason: 'relative', error: '目标位置要填完整路径，例如 D:\\soul-grow-memory' })
         }
-        if (!filesMode()) {
-          return json(res, 200, {
-            ok: false,
-            reason: 'json-mode',
-            error: '当前是 JSON 模式，记忆存在 state.json 里，先切到文件模式再搬',
-          })
+        // 先把内存里最新的记忆落到这个库
+        const lib = libFor(folderId)
+        lib.ensure()
+        flushToFiles()
+        const dirName = folder.dir || ensureFolderDir(folder)
+        const from = resolve(join(folderRootOf(folder), dirName))
+        const to = resolve(join(target, dirName))
+        const parentNow = resolve(folderRootOf(folder))
+        if (resolve(target) === parentNow) {
+          return json(res, 200, { ok: false, reason: 'same-dir', error: '目标位置就是现在的位置' })
         }
-        const from = resolve(memoryRoot())
-        const to = resolve(target)
-        if (from === to) return json(res, 200, { ok: false, reason: 'same-dir', error: '目标位置就是现在的位置' })
-        if (isWithin(from, to) || isWithin(to, from)) {
-          return json(res, 200, { ok: false, reason: 'nested', error: '目标不能是记忆库内部目录，也不能是它的上级目录' })
+        const libRootNow = resolve(memoryRoot())
+        if (isWithin(from, to) || isWithin(to, from) || isWithin(libRootNow, to)) {
+          return json(res, 200, { ok: false, reason: 'nested', error: '目标不能落在记忆库内部，也不能是当前库的上级目录' })
         }
-        if (existsSync(to)) {
+        if (existsSync(target)) {
           let entries = []
           try {
-            entries = readdirSync(to)
+            entries = readdirSync(target)
           } catch {}
           if (entries.length) {
             return json(res, 200, { ok: false, reason: 'not-empty', error: '目标文件夹不是空的，为防覆盖请换个空文件夹' })
           }
         }
-        // 先把内存里最新的记忆落到旧库，再按文件搬
-        // 先把内存里最新的记忆落到各库，再整根搬家
-        for (const { lib } of libsOf()) lib.ensure()
-        flushToFiles()
         const listMd = (dir) => {
           try {
             return readdirSync(dir).filter((f) => f.endsWith('.md'))
@@ -1987,27 +1963,15 @@ export function apply(ctx, config = {}) {
             return []
           }
         }
-        const plan = libsOf().map(({ folder, lib }) => ({
-          folderId: folder.id,
-          from: lib.paths.root,
-          to: join(to, folder.dir || folder.id),
-          count: listMd(join(lib.paths.root, 'notes')).length,
-        }))
-        const wantTotal = plan.reduce((a, p) => a + p.count, 0)
+        const want = listMd(join(from, 'notes')).length
         const madeByUs = !existsSync(to)
         try {
-          for (const p of plan) {
-            mkdirSync(join(p.to, 'notes'), { recursive: true })
-            mkdirSync(join(p.to, '.deleted'), { recursive: true })
-            for (const f of listMd(join(p.from, 'notes'))) copyFileSync(join(p.from, 'notes', f), join(p.to, 'notes', f))
-            for (const f of listMd(join(p.from, '.deleted'))) {
-              copyFileSync(join(p.from, '.deleted', f), join(p.to, '.deleted', f))
-            }
-          }
-          const gotTotal = plan.reduce((a, p) => a + listMd(join(p.to, 'notes')).length, 0)
-          if (gotTotal !== wantTotal) {
-            throw new Error('条数对不上：目标 ' + gotTotal + ' 个文件，原库 ' + wantTotal + ' 个')
-          }
+          mkdirSync(join(to, 'notes'), { recursive: true })
+          mkdirSync(join(to, '.deleted'), { recursive: true })
+          for (const f of listMd(join(from, 'notes'))) copyFileSync(join(from, 'notes', f), join(to, 'notes', f))
+          for (const f of listMd(join(from, '.deleted'))) copyFileSync(join(from, '.deleted', f), join(to, '.deleted', f))
+          const got = listMd(join(to, 'notes')).length
+          if (got !== want) throw new Error('条数对不上：目标 ' + got + ' 个文件，原库 ' + want + ' 个')
         } catch (e) {
           if (madeByUs) {
             try {
@@ -2016,7 +1980,7 @@ export function apply(ctx, config = {}) {
           }
           return json(res, 200, { ok: false, reason: 'copy-failed', error: '复制失败：' + String((e && e.message) || e) })
         }
-        // 核对通过才切配置；旧根目录改名保留，随时能拿回来
+        // 核对通过才切配置；旧分库改名保留，随时能拿回来
         const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
         let keptAt = null
         try {
@@ -2026,19 +1990,15 @@ export function apply(ctx, config = {}) {
             keptAt = bak
           }
         } catch {}
-        useLibraryRoot(to)
         state.storage = state.storage || {}
-        state.storage.kind = 'files'
-        state.storage.memoryDir = to
-        for (const { lib } of libsOf()) lib.ensure()
+        state.storage.folderRoots = state.storage.folderRoots || {}
+        state.storage.folderRoots[folderId] = target
+        libCache.delete(String(folderId))
         hashCache.clear()
         hydrateFromFiles()
         persist(true)
-        store.audit({ actor: 'user', action: 'files.migrate', detail: { from, to, keptAt, notes: wantTotal } })
-        return json(res, 200, {
-          ...snapshot(),
-          migration: { ok: true, from, to, keptAt, notes: wantTotal },
-        })
+        store.audit({ actor: 'user', action: 'files.migrate', detail: { folder: folderId, from, to, keptAt, notes: want } })
+        return json(res, 200, { ...snapshot(), migration: { ok: true, folderId, from, to, keptAt, notes: want } })
       }
       case 'backup.full': {
         // 整机备份：配置 state.json + 整个记忆库（notes/personal/.index/.deleted）一起复制到目标目录
@@ -2283,84 +2243,6 @@ export function apply(ctx, config = {}) {
           })
         }
         return json(res, 200, { ...snapshot(), sync: { renamed, pruned, removedLibraries } })
-      }
-      case 'group.dissolve': {
-        const fid = String(body.folderId || '')
-        const folder = state.folders[fid]
-        if (!folder) return json(res, 200, { ok: false, reason: 'not-found' })
-        const members = (folder.soulIds || []).map((id) => state.souls[id]).filter(Boolean)
-        if (members.length <= 1) return json(res, 200, { ok: false, reason: 'not-a-group' })
-        const keep = members[0]
-        keep.folderId = fid
-        folder.soulIds = [keep.id]
-        if (typeof folder.name !== 'string' || !folder.name.trim() || / \+ /.test(folder.name)) {
-          folder.name = keep.name + ' 的记忆'
-        }
-        const detached = []
-        for (const s of members.slice(1)) {
-          const nf = {
-            id: 'f' + Math.random().toString(36).slice(2, 8),
-            name: s.name + ' 的记忆',
-            notes: [],
-            soulIds: [s.id],
-          }
-          state.folders[nf.id] = nf
-          s.folderId = nf.id
-          detached.push(s.id)
-        }
-        persist(true)
-        store.audit({ actor: 'user', action: 'group.dissolve', detail: { folder: fid, kept: keep.id, detached } })
-        return json(res, 200, snapshot())
-      }
-      case 'soul.group': {
-        const ids = Array.isArray(body.sessionIds)
-          ? body.sessionIds.filter((x) => typeof x === 'string' && x).slice(0, 50)
-          : []
-        if (ids.length < 2) return json(res, 200, { ok: false, reason: 'need-two' })
-        const titles = Array.isArray(body.sessionTitles) ? body.sessionTitles : []
-        const souls = ids.map((sid, i) => ensureSoulFor(sid, titles[i]))
-        const targetId = souls[0].folderId
-        if (!state.folders[targetId]) {
-          state.folders[targetId] = { id: targetId, name: '共享记忆', notes: [], soulIds: [] }
-        }
-        const target = state.folders[targetId]
-        for (const s of souls.slice(1)) {
-          const f = state.folders[s.folderId]
-          if (f && f.id !== targetId) {
-            // 合并记忆到共享文件夹
-            for (const n of f.notes) target.notes.push(n)
-            f.soulIds = f.soulIds.filter((x) => x !== s.id)
-            if (!f.soulIds.length) delete state.folders[f.id]
-          }
-          s.folderId = targetId
-        }
-        target.soulIds = souls.map((s) => s.id)
-        if (typeof body.name === 'string' && body.name.trim()) target.name = body.name.trim().slice(0, 40)
-        else target.name = souls.map((s) => s.name).join(' + ').slice(0, 40)
-        state.activeSoulId = souls[0].id
-        persist(true)
-        store.audit({ actor: 'user', action: 'soul.group', detail: { sessions: ids, folder: targetId } })
-        return json(res, 200, snapshot())
-      }
-      case 'soul.ungroup': {
-        const sid = String(body.sessionId || '')
-        const soul = soulForSession(sid)
-        if (!soul) return json(res, 200, { ok: false, reason: 'not-found' })
-        const folder = state.folders[soul.folderId]
-        if (!folder || folder.soulIds.length <= 1) return json(res, 200, snapshot())
-        const newFolder = {
-          id: 'f' + Math.random().toString(36).slice(2, 8),
-          name: soul.name + ' 的记忆',
-          // 复制一份记忆，但重新发号——编号在整份 state 内必须唯一，直接拷 id 会和组里撞号
-          notes: folder.notes.map((n) => ({ ...JSON.parse(JSON.stringify(n)), id: nextId(n.origin === 'user' ? 'U' : 'A') })),
-          soulIds: [soul.id],
-        }
-        state.folders[newFolder.id] = newFolder
-        folder.soulIds = folder.soulIds.filter((x) => x !== soul.id)
-        soul.folderId = newFolder.id
-        persist(true)
-        store.audit({ actor: 'user', action: 'soul.ungroup', detail: { session: sid } })
-        return json(res, 200, snapshot())
       }
       case 'soul.create': {
         const name = String(body.name || '').trim().slice(0, 40) || '新智能体'

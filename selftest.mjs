@@ -1,7 +1,6 @@
 // Unit test for dsh-soul-grow v2: migration, memory engine, decay, bias, autonomy, API, storage.
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { apply } from './index.js'
@@ -451,7 +450,7 @@ const backHome = await sg.post({ action: 'limits', limits: {} })
 check('切回原灵魂后记忆隔离', backHome.alive === 0, String(backHome.alive))
 const joined = await sg.post({ action: 'soul.create', name: '组员', folderId: soul2.folderId })
 const sharedFolder = joined.folders.find((f) => f.id === soul2.folderId)
-check('加入同一文件夹即组共享', sharedFolder && sharedFolder.soulIds.length === 2, JSON.stringify(sharedFolder))
+check('加入指定记忆文件夹', sharedFolder && sharedFolder.soulIds.length === 2, JSON.stringify(sharedFolder))
 const delOne = await sg.post({ action: 'soul.delete', id: soul2.id })
 check('删除非唯一灵魂', delOne.souls.length === 2, String(delOne.souls.length))
 const lastSoulId = delOne.souls[0].id
@@ -472,28 +471,7 @@ check('特质：温和偏离用常规措辞', tj.text().includes('不爱说笑')
 const tSnap = await tj.post({ action: 'persona', traits: { xi: 3 } })
 check('特质：未给的默认 5', !!tSnap.persona.traits && tSnap.persona.traits.xi === 3 && tSnap.persona.traits.nu === 5, JSON.stringify(tSnap.persona.traits))
 
-// ---------- K. 会话即智能体 / 勾选成组 ----------
-reset()
-const sk = boot()
-const k1 = await sk.post({ action: 'soul.ensure', sessionId: 'sess-a' })
-check('ensure：按会话建灵魂', k1.souls.some((s) => (s.sessions || []).includes('sess-a')))
-await sk.post({ action: 'add', note: 'A 会话的记忆', type: 'fact', importance: 3 })
-const k2 = await sk.post({ action: 'soul.ensure', sessionId: 'sess-b' })
-check('ensure：第二个会话独立', k2.souls.filter((s) => (s.sessions || []).length).length === 2, JSON.stringify(k2.souls.map((s) => s.sessions)))
-await sk.post({ action: 'add', note: 'B 会话的记忆', type: 'fact', importance: 3 })
-const groupedK = await sk.post({ action: 'soul.group', sessionIds: ['sess-a', 'sess-b'] })
-const sharedK = groupedK.folders.find((f) => f.soulIds.length === 2)
-check('成组：两会话共用一个文件夹', !!sharedK, JSON.stringify(groupedK.folders))
-check('成组：记忆合并', sharedK && sharedK.notes === 2, JSON.stringify(sharedK))
-const afterK = await sk.post({ action: 'limits', limits: {} })
-check('成组后两个会话看到同样的记忆', afterK.alive === 2, String(afterK.alive))
-const unK = await sk.post({ action: 'soul.ungroup', sessionId: 'sess-b' })
-const withNotes = unK.folders.filter((f) => f.notes > 0)
-check('拆组：各自独立', withNotes.length === 2, JSON.stringify(withNotes))
-const needTwo = await sk.post({ action: 'soul.group', sessionIds: ['sess-a'] })
-check('成组：少于两个会话被拒', needTwo.ok === false && needTwo.reason === 'need-two')
-
-// ---------- L. v2.1：编号跨文件夹唯一 / 解散组 / 指名绑定 ----------
+// ---------- L. 编号跨文件夹唯一 / 指名绑定 ----------
 reset()
 const sl = boot()
 await sl.post({ action: 'soul.ensure', sessionId: 'sess-x' })
@@ -504,20 +482,6 @@ const raw = JSON.parse(readFileSync(STATE, 'utf8'))
 const allIds = Object.values(raw.folders).flatMap((f) => f.notes.map((n) => n.id))
 check('编号跨文件夹不重复', new Set(allIds).size === allIds.length, JSON.stringify(allIds))
 
-const groupedL = await sl.post({ action: 'soul.group', sessionIds: ['sess-x', 'sess-y'] })
-const sharedL = groupedL.folders.find((f) => f.soulIds.length === 2)
-const dissolved = await sl.post({ action: 'group.dissolve', folderId: sharedL.id })
-const groupsLeft = dissolved.folders.filter((f) => f.soulIds.length > 1)
-check('解散组：不再有共享文件夹', groupsLeft.length === 0, JSON.stringify(dissolved.folders))
-check('解散组：记忆留在留存者手里', dissolved.folders.some((f) => f.notes >= 1), JSON.stringify(dissolved.folders))
-const rawAfterDissolve = JSON.parse(readFileSync(STATE, 'utf8'))
-const idsAfterDissolve = Object.values(rawAfterDissolve.folders).flatMap((f) => f.notes.map((n) => n.id))
-check('解散组后编号仍唯一', new Set(idsAfterDissolve).size === idsAfterDissolve.length, JSON.stringify(idsAfterDissolve))
-
-const unUn = await sl.post({ action: 'soul.ungroup', sessionId: 'sess-y' })
-const rawUngroup = JSON.parse(readFileSync(STATE, 'utf8'))
-const idsUngroup = Object.values(rawUngroup.folders).flatMap((f) => f.notes.map((n) => n.id))
-check('拆组复制记忆时重新发号', new Set(idsUngroup).size === idsUngroup.length, JSON.stringify(idsUngroup))
 
 reset()
 const sb = boot()
@@ -627,7 +591,7 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   const okDir = await sp.post({ action: 'storage', externalDir: EXT })
   check('正常的独立目录可以设置', okDir.ok !== false && okDir.storage && okDir.storage.externalDir === EXT)
 }
-// ---------- Q. 记忆库搬家 ----------
+// ---------- Q. 单库搬家（只搬当前会话的分库）----------
 {
   reset()
   const rnd = () => Math.random().toString(36).slice(2, 8)
@@ -636,38 +600,49 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   await sq.post({ action: 'add', note: '搬家测试乙 ' + rnd(), type: 'preference', importance: 4 })
   const qMode = await sq.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
   const qFid = qMode.folders[0].id
-  const beforeCount = mdUnder(LIB, 'notes').length
+  const qLib = (qMode.library.libraries || []).find((x) => x.folderId === qFid)
+  const qDir = qLib ? basename(qLib.root) : qFid
+  const beforeCount = qMode.alive
 
-  const same = await sq.post({ action: 'files.migrate', targetDir: LIB })
-  check('搬家：拒绝原地', same.ok === false && same.reason === 'same-dir', JSON.stringify(same).slice(0, 100))
-  const nested = await sq.post({ action: 'files.migrate', targetDir: join(LIB, 'sub') })
-  check('搬家：拒绝目标在库内部', nested.ok === false && nested.reason === 'nested', JSON.stringify(nested).slice(0, 100))
-  const rel = await sq.post({ action: 'files.migrate', targetDir: 'relative-dir' })
-  check('搬家：拒绝相对路径', rel.ok === false && rel.reason === 'relative')
+  // 第二个会话：独立分库，搬家时不能动（先建独立灵魂再绑定，避免 ensure 认领默认灵魂）
+  const q2 = await sq.post({ action: 'soul.create', name: '别的会话' })
+  const otherSoul = q2.souls.find((x) => x.name === '别的会话')
+  await sq.post({ action: 'soul.ensure', sessionId: 'q-other', soulId: otherSoul.id })
+  await sq.post({ action: 'add', note: '别的会话的记忆 ' + rnd(), type: 'fact', importance: 3 })
+  const otherFid = otherSoul.folderId
+  await sq.post({ action: 'soul.select', id: qMode.souls[0].id })
+
+  const same = await sq.post({ action: 'files.migrate', targetDir: LIB, folderId: qFid })
+  check('单库搬家：拒绝原地', same.ok === false && same.reason === 'same-dir', JSON.stringify(same).slice(0, 100))
+  const nested = await sq.post({ action: 'files.migrate', targetDir: join(LIB, 'sub'), folderId: qFid })
+  check('单库搬家：拒绝目标在总库内部', nested.ok === false && nested.reason === 'nested', JSON.stringify(nested).slice(0, 100))
+  const rel = await sq.post({ action: 'files.migrate', targetDir: 'relative-dir', folderId: qFid })
+  check('单库搬家：拒绝相对路径', rel.ok === false && rel.reason === 'relative')
   mkdirSync(LIB2, { recursive: true })
   writeFileSync(join(LIB2, 'someone.txt'), 'not mine')
-  const notEmpty = await sq.post({ action: 'files.migrate', targetDir: LIB2 })
-  check('搬家：拒绝非空目标', notEmpty.ok === false && notEmpty.reason === 'not-empty', JSON.stringify(notEmpty).slice(0, 100))
-  check('搬家：拒绝后原库没被动', mdUnder(LIB, 'notes').length === beforeCount)
+  const notEmpty = await sq.post({ action: 'files.migrate', targetDir: LIB2, folderId: qFid })
+  check('单库搬家：拒绝非空目标', notEmpty.ok === false && notEmpty.reason === 'not-empty', JSON.stringify(notEmpty).slice(0, 100))
+  check('单库搬家：拒绝后原库没被动', mdUnder(join(LIB, qDir), 'notes').length === beforeCount)
   rmSync(LIB2, { recursive: true, force: true })
 
-  const moved = await sq.post({ action: 'files.migrate', targetDir: LIB2 })
-  check('搬家：迁移成功', moved.ok === true && moved.library.root === resolve(LIB2), JSON.stringify(moved.library || moved).slice(0, 140))
-  check('搬家：目标条数一致', mdUnder(LIB2, 'notes').length === beforeCount, String(beforeCount))
-  check('搬家：旧目录改名保留', !!(moved.migration && moved.migration.keptAt) && existsSync(moved.migration.keptAt))
-  check('搬家：原库位置已不在', !existsSync(LIB))
-  check('搬家：召回仍能读到', sq.sections[0].text({}).includes('搬家测试甲'))
+  const moved = await sq.post({ action: 'files.migrate', targetDir: LIB2, folderId: qFid })
+  check('单库搬家：迁移成功', moved.ok === true && moved.migration && moved.migration.folderId === qFid, JSON.stringify(moved.migration || {}).slice(0, 140))
+  check('单库搬家：目标条数一致', mdUnder(join(LIB2, qDir), 'notes').length === beforeCount, String(beforeCount))
+  check('单库搬家：旧目录改名保留', !!(moved.migration && moved.migration.keptAt) && existsSync(moved.migration.keptAt))
+  check('单库搬家：原位置已不在', !existsSync(join(LIB, qDir)))
+  check('单库搬家：召回仍能读到', sq.sections[0].text({}).includes('搬家测试甲'))
 
   const sq2 = boot()
+  console.log('DEBUG text=' + JSON.stringify(String(sq2.sections[0].text({})).slice(0, 600)))
   const re = await sq2.post({ action: 'limits', limits: {} })
-  check('搬家：重启后从新库读回', re.alive === beforeCount && sq2.sections[0].text({}).includes('搬家测试甲'), String(re.alive))
-  const again = await sq2.post({ action: 'files.migrate', targetDir: join(LIB2, 'inside') })
-  check('搬家：换库后仍守卫库内', again.ok === false && again.reason === 'nested', JSON.stringify(again).slice(0, 100))
+  check('单库搬家：重启后从新库读回', re.alive === beforeCount && sq2.sections[0].text({}).includes('搬家测试甲'), String(re.alive) + ' / ' + JSON.stringify(re.folders))
+  const otherRoot = libRootOf(moved, otherFid)
+  check('单库搬家：其他库没动', mdUnder(otherRoot, 'notes').length === 1, String(mdUnder(otherRoot, 'notes').length) + ' / ' + otherRoot)
 
-  reset() // 收尾：别把搬家出来的旧库备份留在测试目录里
+  reset()
 }
 
-// ---------- R. 一库一文件夹：单智能体 / 智能体组 ----------
+// ---------- R. 一库一文件夹（单会话）----------
 {
   reset()
   const rnd = () => Math.random().toString(36).slice(2, 8)
@@ -681,21 +656,21 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   await sr.post({ action: 'soul.select', id: soulB.id })
   await sr.post({ action: 'add', note: '乙的库 ' + rnd(), type: 'fact', importance: 3 })
 
-  // 丙 与 乙 同组（同一个记忆文件夹 = 同一个库）
-  const madeC = await sr.post({ action: 'soul.create', name: '丙', folderId: soulB.folderId })
+  // 丙：独立记忆文件夹
+  const madeC = await sr.post({ action: 'soul.create', name: '丙' })
   const soulC = madeC.souls.find((s) => s.name === '丙')
   await sr.post({ action: 'soul.select', id: soulC.id })
   await sr.post({ action: 'add', note: '丙的库 ' + rnd(), type: 'fact', importance: 3 })
 
   const rm = await sr.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
-  check('一库一文件夹：每个记忆文件夹一个库目录', (rm.library.libraries || []).length === 2, JSON.stringify((rm.library.libraries || []).map((x) => x.root)))
+  check('一库一文件夹：每个记忆文件夹一个库目录', (rm.library.libraries || []).length === 3, JSON.stringify((rm.library.libraries || []).map((x) => x.root)))
   const libA = libRootOf(rm, fidA)
 const libB = libRootOf(rm, soulB.folderId)
 check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes')) && existsSync(join(libA, 'notes')), JSON.stringify(readdirSync(LIB)))
   check('一库一文件夹：甲库 1 条', mdUnder(libA, 'notes').length === 1, String(mdUnder(libA, 'notes').length))
-  check('一库一文件夹：组库 2 条', mdUnder(libB, 'notes').length === 2, String(mdUnder(libB, 'notes').length))
+  check('一库一文件夹：乙库 1 条', mdUnder(libB, 'notes').length === 1, String(mdUnder(libB, 'notes').length))
   check('一库一文件夹：三个库文件总数为 3', mdUnder(LIB, 'notes').length === 3, String(mdUnder(LIB, 'notes').length))
-  check('一库一文件夹：当前智能体只读到自己的 2 条', rm.alive === 2, String(rm.alive))
+  check('一库一文件夹：当前智能体只读到自己的 1 条', rm.alive === 1, String(rm.alive))
 
   const hits = await sr.get('/soul-grow/api/search?q=' + encodeURIComponent('乙的库'))
   check('搜索跨库命中', hits.ok && hits.hits.length === 1, JSON.stringify(hits).slice(0, 120))
@@ -703,7 +678,7 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
 
   const sr2 = boot()
   const snapR = await sr2.post({ action: 'limits', limits: {} })
-  check('一库一文件夹：重启后当前库 2 条', snapR.alive === 2, String(snapR.alive))
+  check('一库一文件夹：重启后当前库 1 条', snapR.alive === 1, String(snapR.alive))
   check('一库一文件夹：重启后另一库还在', mdUnder(libA, 'notes').length === 1, String(mdUnder(libA, 'notes').length))
   reset()
 }
@@ -873,16 +848,6 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
   check('人格卡：导入后卡跟着变', existsSync(join(vDir2, 'persona.json')) && JSON.parse(readFileSync(join(vDir2, 'persona.json'), 'utf8')).name === '导入来的名字')
   rmSync(cardFile, { force: true })
 
-  // 组：两个智能体共用一个库，各有自己的 personal/<id>/
-  reset()
-  const sg = boot()
-  const gMade = await sg.post({ action: 'soul.group', sessionIds: ['s-g1', 's-g2'], sessionTitles: ['组甲', '组乙'] })
-  const gMode = await sg.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
-  const gFid = gMade.folders[0].id
-  const gRoot = libRootOf(gMode, gFid)
-  const gSouls = gMode.souls.map((s) => s.id)
-  check('人格卡：组里每个智能体各一份', gSouls.length === 2 && gSouls.every((id) => existsSync(join(gRoot, 'personal', id, 'persona.json'))), JSON.stringify(gSouls))
-  reset()
 }
 
 // ---------- W. 整机备份（配置 + 记忆）----------
@@ -939,52 +904,6 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
   check('源码全部是合法 UTF-8', invalid.length === 0, JSON.stringify(invalid))
   check('package.json 首字符是 {', readFileSync(join(ROOT, 'package.json'), 'utf8').charAt(0) === '{')
   check('cordis.patch.yml 首字符是 -', readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8').trimStart().charAt(0) === '-')
-}
-
-// ---------- N. 实验性功能（默认关） ----------
-{
-  console.log('\n--- N. 实验性功能 ---')
-  const { normalizeExperimental, buildLinks, relatedNotes, composeEducation, tickDiary } = await import('./experimental.js')
-  const ex = normalizeExperimental(undefined)
-  check('实验功能默认关闭', ex.enabled === false && ex.links === true && ex.educate === true)
-  check('实验开关保留布尔值', normalizeExperimental({ enabled: true, links: false }).enabled === true)
-
-  const a = { id: 'a1', type: 'preference', text: '主人喜欢短句，说话别啰嗦', createdAt: new Date().toISOString() }
-  const b = { id: 'b1', type: 'preference', text: '主人喜欢短句，说话别啰嗦呀', createdAt: new Date().toISOString() }
-  const c = { id: 'c1', type: 'fact', text: '服务器在 D 盘', createdAt: new Date().toISOString() }
-  const links = buildLinks([a, b, c])
-  check('联想图给相似记忆连边', (links.get('a1') || []).some((x) => x.to === 'b1'), JSON.stringify(links.get('a1')))
-  const rel = relatedNotes([a, b, c], ['a1'], { limit: 2 })
-  check('相关记忆捞得到', rel.length >= 1 && rel[0].note.id === 'b1', JSON.stringify(rel.map((x) => x.note.id)))
-
-  const edu = composeEducation(
-    [
-      { id: 'e1', type: 'agreement', text: '以后别叫我老大，叫主人' },
-      { id: 'e2', type: 'self', text: '我是桌面上的小女仆' },
-      { id: 'e3', type: 'preference', text: '喜欢短句' },
-    ],
-    { userRules: '不许动手机' },
-  )
-  const eduText = edu.join('\n')
-  check('教育段含主人准则', eduText.includes('不许动手机'))
-  check('教育段含约定与自我', eduText.includes('约定') && eduText.includes('你对自己的认识'))
-  check('教育段含记忆怎么用', eduText.includes('你记得的事该怎么用'))
-
-  const logs = mkdtempSync(join(tmpdir(), 'soul-grow-exp-'))
-  const r = tickDiary({ auditDir: logs }, [a, b, c], {})
-  check('心跳写了日记', !!r.diary && existsSync(r.diary), String(r.diary))
-  check('心跳统计相似对', r.similar >= 1, String(r.similar))
-  rmSync(logs, { recursive: true, force: true })
-
-  // 提示词层：关闭时与稳定版一致，开启后追加教育段
-  reset()
-  const exp = boot()
-  await exp.post({ action: 'add', note: '以后别叫我老大，叫主人', type: 'agreement', importance: 5 })
-  check('实验关闭时不追加教育段', !exp.text().includes('约定（主人明确要求过的'))
-  await exp.post({ action: 'experimental', experimental: { enabled: true, links: true, educate: true, heartbeat: false } })
-  check('实验开启后追加教育段', exp.text().includes('约定（主人明确要求过的'))
-  const snap = await exp.post({ action: 'experimental.tick' })
-  check('实验心跳接口可用', !!(snap.tick && snap.tick.diary), JSON.stringify(snap.tick || null).slice(0, 60))
 }
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)

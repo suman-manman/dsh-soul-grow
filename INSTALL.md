@@ -60,7 +60,7 @@ DSH → 插件 → 添加插件 → 选 `.tgz`。
 ## 六、自测
 
 ```bash
-node selftest.mjs      # 217 项，全过才算环境正常
+node selftest.mjs      # 193 项，全过才算环境正常
 ```
 
 ## 七、许可
