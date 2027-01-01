@@ -20,12 +20,6 @@ import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { createStore } from './store.js'
 import { createLibrary } from './memory-files.js'
-import {
-  composeEducation,
-  normalizeExperimental,
-  relatedNotes,
-  tickDiary,
-} from './experimental.js'
 
 export const name = 'soul-grow'
 export const inject = ['systemPrompt', 'tools', 'webServer']
@@ -42,8 +36,63 @@ const FIRST_RUN_SEED =
 
 const TYPES = ['fact', 'preference', 'event', 'agreement', 'self']
 const EAGERNESS = ['max', 'high', 'low']
-const DEFAULT_HIGH_RULE = { minImportance: 2, types: ['fact', 'preference', 'event', 'agreement', 'self'], maxPerTurn: 2 }
+
+// ---- v2.6.0 记忆架构（基础）：联想 + 遗忘曲线 ----
+const IMPORTANCE_MAX = 10
+const IMPORTANCE_DEFAULT = 6
+// 关系类型不再固定五种：kind 是 Agent 自己判断、自己命名的自由文本（关系名）。
+// RELATION_LABEL 只给旧的已知关系名做显示兼容（中文名 / 颜色映射用）；关系名本身不限种类。
+const RELATION_LABEL = { similar: '类似', series: '系列', causal: '因果', inclusion: '包含', systemic: '系统' }
+const RELATION_KIND_MAX = 30
+const DEFAULT_CURVE = {
+  n: 1, // 重要度系数
+  m: 1, // 提及（refer）系数
+  p: 1, // 关联（relate）系数
+  q: 1, // 时间衰减系数
+  base: 0.5, // 保底项：新记忆 refer=relate=0 时仍能被想起（避免死锁）
+  referCap: 10, // refer 归一化封顶
+  relateCap: 10, // relate 归一化封顶
+}
+// 新尺度默认门槛：旧 2/5 = 新 4/10
+const DEFAULT_HIGH_RULE = { minImportance: 4, types: ['fact', 'preference', 'event', 'agreement', 'self'], maxPerTurn: 2 }
 const MAX_LIMIT = 200
+
+const clampNum = (v, lo, hi, fallback) => {
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback
+}
+
+/** 曲线系数统一整形：n/m/p ∈ [0,1]，q ∈ [0.05,1]，其余给上下界 */
+function normalizeCurve(raw) {
+  const c = Object.assign({}, DEFAULT_CURVE, raw && typeof raw === 'object' ? raw : {})
+  const out = {}
+  for (const k of ['n', 'm', 'p']) out[k] = clampNum(c[k], 0, 1, DEFAULT_CURVE[k])
+  out.q = clampNum(c.q, 0.05, 1, DEFAULT_CURVE.q)
+  out.base = clampNum(c.base, 0, 2, DEFAULT_CURVE.base)
+  out.referCap = Math.round(clampNum(c.referCap, 1, 100, DEFAULT_CURVE.referCap))
+  out.relateCap = Math.round(clampNum(c.relateCap, 1, 100, DEFAULT_CURVE.relateCap))
+  return out
+}
+
+/** [{id, kind}] 清洗：kind 是 Agent 自主命名的关系（任意非空文本，最长 30 字，不过滤种类）；id 非空、去重、最多 30 条 */
+function cleanRelates(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const r of list) {
+    if (!r || typeof r !== 'object') continue
+    const id = typeof r.id === 'string' ? r.id.trim() : ''
+    let kind = typeof r.kind === 'string' ? r.kind.replace(/\s+/g, ' ').trim() : ''
+    if (!id || !kind) continue
+    if (kind.length > RELATION_KIND_MAX) kind = kind.slice(0, RELATION_KIND_MAX)
+    const key = id + '|' + kind
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ id, kind })
+    if (out.length >= 30) break
+  }
+  return out
+}
 
 const TEXT = (text) => [{ type: 'text', text }]
 const nowIso = () => new Date().toISOString()
@@ -90,8 +139,9 @@ function newSoul(partial = {}) {
       eagerness: 'high',
       highRule: Object.assign({}, DEFAULT_HIGH_RULE),
       bias: { fact: 2, preference: 3, event: 1, agreement: 2, self: 1 },
+      curve: Object.assign({}, DEFAULT_CURVE),
     },
-    limits: { maxNotes: 100, injectCount: 7, injectChars: 900, retentionK: 1 },
+    limits: { maxNotes: 100, injectCount: 7, injectChars: 900 },
     folderId: partial.folderId || 'f' + Math.random().toString(36).slice(2, 8),
     enabled: true,
     sessions: [],
@@ -105,6 +155,11 @@ function normalizeNote(n) {
   if (typeof n.summary !== 'string') n.summary = null
   if (!Array.isArray(n.mergedFrom)) n.mergedFrom = []
   if (n.deletedAt === undefined) n.deletedAt = null
+  // v2.6.0 新字段：老数据缺省时从 accessCount / lastUsedAt 推出来
+  if (!Number.isFinite(Number(n.refer))) n.refer = Math.max(0, Number(n.accessCount) || 0)
+  if (typeof n.lastMentionAt !== 'string') n.lastMentionAt = n.lastUsedAt || null
+  if ('seriesId' in n) delete n.seriesId
+  n.relates = cleanRelates(n.relates)
   return n
 }
 
@@ -115,11 +170,11 @@ function normalizeSoul(s) {
   if (!Array.isArray(s.persona.history)) s.persona.history = []
   s.memory = Object.assign({}, base.memory, s.memory || {})
   s.memory.highRule = Object.assign({}, DEFAULT_HIGH_RULE, s.memory.highRule || {})
+  s.memory.curve = normalizeCurve(s.memory.curve)
   const EAGER_ALIAS = { every: 'max', middle: 'high', conservative: 'low', balanced: 'high', eager: 'max' }
   if (EAGER_ALIAS[s.memory.eagerness]) s.memory.eagerness = EAGER_ALIAS[s.memory.eagerness]
   if (!EAGERNESS.includes(s.memory.eagerness)) s.memory.eagerness = 'high'
   s.limits = Object.assign({}, base.limits, s.limits || {})
-  if (!Number.isFinite(s.limits.retentionK)) s.limits.retentionK = 1
   if (!Array.isArray(s.sessions)) s.sessions = []
   if (typeof s.enabled !== 'boolean') s.enabled = true
   if (!s.id) s.id = base.id
@@ -128,6 +183,7 @@ function normalizeSoul(s) {
 }
 
 function normalizeV6(raw) {
+  const legacyScale = raw.importanceVersion !== 10 // 旧库：重要度 1–5
   for (const f of Object.values(raw.folders)) {
     f.notes = Array.isArray(f.notes) ? f.notes.map(normalizeNote).filter(Boolean) : []
     if (!Array.isArray(f.soulIds)) f.soulIds = []
@@ -170,10 +226,24 @@ function normalizeV6(raw) {
     seen.set(key, keep)
   }
 
+  // 旧数据（重要度 1–5）→ 新尺度 1–10：每条 ×2，high 门槛同步 ×2（只做一次，靠 importanceVersion 判断）
+  if (legacyScale) {
+    for (const f of Object.values(raw.folders)) {
+      for (const n of f.notes || []) {
+        const v = Number(n.importance)
+        n.importance = clampInt((Number.isFinite(v) && v > 0 ? v : 3) * 2, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT)
+      }
+    }
+    for (const s of Object.values(raw.souls)) {
+      const r = s.memory && s.memory.highRule
+      if (r) r.minImportance = clampInt(Number(r.minImportance ?? 2) * 2, 1, IMPORTANCE_MAX, DEFAULT_HIGH_RULE.minImportance)
+    }
+  }
+  raw.importanceVersion = 10
+
   if (!raw.souls[raw.activeSoulId]) raw.activeSoulId = Object.keys(raw.souls)[0]
   if (!raw.storage || typeof raw.storage !== 'object') raw.storage = { externalDir: '' }
   if (typeof raw.storage.externalDir !== 'string') raw.storage.externalDir = ''
-  raw.experimental = normalizeExperimental(raw.experimental)
   raw.version = 6
   return raw
 }
@@ -252,6 +322,7 @@ function migrate(raw) {
   })
   return normalizeV6({
     version: 6,
+    importanceVersion: raw ? 0 : 10, // 全新安装直接是新尺度；v1 老数据走 ×2 迁移
     createdAt: (raw && raw.createdAt) || now,
     updatedAt: null,
     scope: 'global',
@@ -296,6 +367,8 @@ function bindViews(state) {
     set bias(v) { active().memory.bias = v },
     get highRule() { return active().memory.highRule },
     set highRule(v) { active().memory.highRule = v },
+    get curve() { return active().memory.curve },
+    set curve(v) { active().memory.curve = v },
   }
   def('memory', () => memoryView)
   return state
@@ -340,6 +413,8 @@ export function apply(ctx, config = {}) {
 
   let state = migrate(null)
   const loaded = store.load()
+  // 旧库（重要度 1–5）标记：文件模式下真实笔记来自 .md，迁移要等 hydrate 之后再做
+  const legacyOnDisk = !!(loaded.state && loaded.state.importanceVersion !== 10)
   if (loaded.state) {
     state = migrate(loaded.state)
   } else if (typeof config.seed === 'string' && config.seed.trim()) {
@@ -395,7 +470,7 @@ export function apply(ctx, config = {}) {
    */
   function ensureFolderDir(folder) {
     if (!folder) return String('')
-    const root = memoryRoot()
+    const root = folderRootOf(folder)
     const own = folder.dir ? String(folder.dir) : String(folder.id)
     const taken = new Set()
     for (const other of Object.values(state.folders || {})) {
@@ -456,7 +531,8 @@ export function apply(ctx, config = {}) {
     if (!libCache.has(key)) {
       const folder = state.folders && state.folders[key]
       const dir = folder ? ensureFolderDir(folder) : key
-      libCache.set(key, createLibrary({ root: join(memoryRoot(), dir || key) }))
+      const root = folder ? folderRootOf(folder) : memoryRoot()
+      libCache.set(key, createLibrary({ root: join(root, dir || key) }))
     }
     return libCache.get(key)
   }
@@ -501,12 +577,23 @@ export function apply(ctx, config = {}) {
     return (state.storage && state.storage.memoryDir) || join(home, 'soul-grow', 'memory')
   }
 
+  /**
+   * 分库的父目录：默认就是总库根；某个会话的记忆库被单独搬走后，
+   * 在 state.storage.folderRoots[folderId] 里记住它新的父目录。
+   * 结构：<总库>/<会话名 的记忆>/ 或 <自定义父目录>/<会话名 的记忆>/
+   */
+  function folderRootOf(folder) {
+    const roots = (state.storage && state.storage.folderRoots) || {}
+    const custom = folder && roots[folder.id]
+    return custom && typeof custom === 'string' ? custom : memoryRoot()
+  }
+
   function filesMode() {
     return !!(state.storage && state.storage.kind === 'files')
   }
 
   const noteHash = (n) =>
-    `${n.type}|${n.importance}|${n.summary || ''}|${n.createdAt || ''}|${String(n.text || '')}`
+    `${n.type}|${n.importance}|${n.summary || ''}|${n.createdAt || ''}|${String(n.text || '')}|${JSON.stringify(n.relates || [])}`
 
   const hashCache = new Map()
 
@@ -729,7 +816,7 @@ export function apply(ctx, config = {}) {
     const se = c.memory.selfEdit || {}
     L.push('- 自改权限：性格 ' + (se.persona || 'off') + ' / 偏向 ' + (se.bias || 'off') + ' / 积极度 ' + (se.eagerness || 'off'))
     if (c.memory.highRule) {
-      L.push('- high 档条件：重要度 ≥ ' + (c.memory.highRule.minImportance ?? 2) + '，类型 ' + ((c.memory.highRule.types || []).join('/') || '不限'))
+      L.push('- high 档条件：重要度 ≥ ' + (c.memory.highRule.minImportance ?? DEFAULT_HIGH_RULE.minImportance) + '，类型 ' + ((c.memory.highRule.types || []).join('/') || '不限'))
     }
     if (c.limits) {
       L.push('- 容量：最多 ' + c.limits.maxNotes + ' 条，每轮注入 ' + c.limits.injectCount + ' 条 / ' + c.limits.injectChars + ' 字')
@@ -836,6 +923,28 @@ export function apply(ctx, config = {}) {
     } catch {}
   }
   hydrateFromFiles()
+  // v2.6.0 迁移：文件模式下的旧笔记（重要度 1–5）在 hydrate 之后才能真正改到 → ×2 并写回
+  if (legacyOnDisk) {
+    if (filesMode()) {
+      try {
+        for (const f of Object.values(state.folders || {})) {
+          for (const n of f.notes || []) {
+            const v = Number(n.importance)
+            n.importance = clampInt((Number.isFinite(v) && v > 0 ? v : 3) * 2, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT)
+          }
+        }
+        // 旧文件里没有的新字段按默认补：refer / relates（normalizeNote 已在旧内存态做过）
+        for (const f of Object.values(state.folders || {})) {
+          for (const n of f.notes || []) normalizeNote(n)
+        }
+        persist(true)
+      } catch {}
+    } else {
+      try {
+        persist(true)
+      } catch {}
+    }
+  }
   if (filesMode()) {
     // 启动时补一次人格卡（老库升级后第一次启动就会生成 personal/）
     for (const { folder } of libsOf()) {
@@ -930,7 +1039,7 @@ export function apply(ctx, config = {}) {
   function highRule() {
     const r = state.memory.highRule || DEFAULT_HIGH_RULE
     return {
-      minImportance: clampInt(r.minImportance, 1, 5, DEFAULT_HIGH_RULE.minImportance),
+      minImportance: clampInt(r.minImportance, 1, IMPORTANCE_MAX, DEFAULT_HIGH_RULE.minImportance),
       types: Array.isArray(r.types) && r.types.length ? r.types.filter((t) => TYPES.includes(t)) : DEFAULT_HIGH_RULE.types.slice(),
       maxPerTurn: clampInt(r.maxPerTurn, 1, 5, DEFAULT_HIGH_RULE.maxPerTurn),
     }
@@ -958,7 +1067,17 @@ export function apply(ctx, config = {}) {
     const lines = ['## 关于这份人格', '你不是在扮演固定的角色卡，而是在相处中慢慢长成现在这样。']
     lines.push('记录准则：' + eagerText())
     lines.push(biasSummary())
-    lines.push('要记时调用 soul_note：一句话说清，type 选 fact/preference/event/agreement/self，importance 1–5。')
+    lines.push(
+      '要记时调用 soul_note：一句话说清，type 选 fact/preference/event/agreement/self，importance 1–10（默认 6）。' +
+        '记忆之间的关系由你自己判断、自己连线：写新记忆时若与已有记忆有关，可带 relates:[{id,kind}]；' +
+        '平时也可调用 soul_relate（from, to, kind）给两条已有记忆连线或取消连线。kind 是你自己起的关系名（中文/英文都行，如 因果、包含、导致、喜欢、启发、矛盾…），不限于固定几种。',
+    )
+    lines.push(
+      '记忆是思考的素材，不是背出来的答案：每条记忆都带着变量（记于何时、距今多久、重要度、被提及次数、类型、关系）。回应前先主动对比这些变量——时间（隔了多久？现在还成立吗？）、对象/事情（同一件事前后变了吗？）、内容（偏好/态度/约定有没有变化或矛盾）——再决定回答、应和还是发问；对方隔了很久才回来，要自然注意到。',
+    )
+    lines.push(
+      '更重要的是关联思考：从一条记忆顺着关系线想到另一条——因果（为什么？什么导致的？）、变化（前后对比）、同类（哪些是一类/有共性）、矛盾或缺口（要不要核对、该不该发问）——把记忆链和变量对比结合起来，得出新的判断。也可以调 soul_recall（可带 keyword 关键字，或 memoryId 看某条记忆的邻居链）主动去找相关记忆。',
+    )
     const s = state.persona.selfEdit
     const editable = ['persona', 'bias', 'eagerness'].filter((k) => s[k] && s[k] !== 'off')
     if (editable.length) {
@@ -980,21 +1099,138 @@ export function apply(ctx, config = {}) {
     return lines.join('\n')
   }
 
-  // ---------- memory engine ----------
+  // ---------- memory engine (v2.6.0 记忆架构·基础) ----------
+  //
+  // 联想关系（同一个记忆文件夹内，互不跨库）：
+  //   关系由 Agent 自己判断、自己命名、自己连线：
+  //     · 写记忆时：soul_note 的 relates:[{id, kind}]
+  //     · 给已有记忆连线/取消：soul_relate({from, to, kind [, remove:true]})
+  //   kind 是任意非空文本（关系名），不再限定为固定的五种；程序不再自动判定「类似/系列」关系
+  //   （那两个名字只是 Agent 可以选用的参考名，不再是硬性要求）。
+  //
+  // 遗忘曲线（文档公式的数值化版本）：
+  //   程度 = (imp/10 * n) * (base + refer/封顶 * m + relate/封顶 * p) * exp(-idle / (q*(3+7*imp/10)))
+  //   imp    = important 1–10（归一化到 0.1–1）
+  //   refer  = 形成后被提及/被采用的次数（封顶归一化）
+  //   relate = 关联记忆数（封顶归一化）
+  //   idle   = 距上次被提及的天数，下限 0.25 天；被注入 / 合并 / 重复写入都会刷新
+  //   base   = 保底项：refer=relate=0 的新记忆也不会得 0 分而永远召不回
 
-  function retention(note) {
-    const now = Date.now()
-    const last = Date.parse(note.lastUsedAt || note.createdAt || '') || now
-    const days = Math.max(0, (now - last) / 86400000)
-    const imp = clampInt(note.importance, 1, 5, 3)
-    const k = Number.isFinite(state.limits.retentionK) ? state.limits.retentionK : 1
-    return Math.exp(-days / (k * (3 + imp * 4)))
+  function curveCfg() {
+    return normalizeCurve(state.memory.curve)
   }
 
-  function score(note) {
-    const strength = 1 + 0.3 * Math.min(note.accessCount || 0, 10)
+  /** 纯函数：由一组记忆算出联想图 { adj, edges:[{source,target,kind,weight}], kinds:[本图出现的关系名] }（只认 Agent 标出的 relates） */
+  function buildRelations(notes) {
+    const byId = new Map(notes.map((n) => [n.id, n]))
+    const adj = new Map(notes.map((n) => [n.id, new Map()]))
+    const edges = []
+    const kinds = []
+    const seenEdge = new Set()
+    const add = (a, b, kind) => {
+      if (!a || !b || a === b || !adj.has(a) || !adj.has(b) || !kind) return
+      const key = [a, b].sort().join('\u0001') + '|' + kind
+      if (seenEdge.has(key)) return
+      seenEdge.add(key)
+      adj.get(a).set(b, true)
+      adj.get(b).set(a, true)
+      edges.push({ source: a, target: b, kind, weight: 1 })
+      if (!kinds.includes(kind)) kinds.push(kind)
+    }
+    // 唯一来源：Agent 在记忆上标出的 relates（关系由它自己判断、自己起名）
+    for (const n of notes) {
+      for (const r of n.relates || []) {
+        if (!r || typeof r.kind !== 'string' || !r.kind.trim() || !byId.has(r.id)) continue
+        add(n.id, r.id, r.kind.trim())
+      }
+    }
+    return { adj, edges, kinds }
+  }
+
+  /** id → 关联记忆数（去重后的邻居数） */
+  function relationDegree(notes) {
+    const { adj } = buildRelations(notes)
+    const out = new Map()
+    for (const [id, m] of adj) out.set(id, m.size)
+    return out
+  }
+
+  /** 记忆程度（遗忘曲线）：见上方公式 */
+  function memoryDegree(note, relateCount = 0) {
+    const c = curveCfg()
+    const imp = clampInt(note.importance, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT)
+    const imp01 = imp / IMPORTANCE_MAX
+    const refer = Math.max(0, Number(note.refer ?? note.accessCount ?? 0) || 0)
+    const relate = Math.max(0, Number(relateCount) || 0)
+    const refer01 = Math.min(refer, c.referCap) / c.referCap
+    const relate01 = Math.min(relate, c.relateCap) / c.relateCap
+    const now = Date.now()
+    const last = Date.parse(note.lastMentionAt || note.lastUsedAt || note.createdAt || '') || now
+    const idle = Math.max(0.25, Math.max(0, (now - last) / 86400000))
+    const decay = Math.exp(-idle / (c.q * (3 + 7 * imp01)))
+    return imp01 * c.n * (c.base + refer01 * c.m + relate01 * c.p) * decay
+  }
+
+  function score(note, relateCount = 0) {
     const bias = (state.memory.bias[note.type] ?? 2) / 2
-    return retention(note) * strength * bias
+    return memoryDegree(note, relateCount) * bias
+  }
+
+  /** 本地时间 YYYY-MM-DD HH:mm */
+  function fmtLocalTime(ms) {
+    const d = new Date(ms)
+    const p2 = (x) => String(x).padStart(2, '0')
+    return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes())
+  }
+
+  /** 间隔说人话：分钟 / 小时 / 天 */
+  function fmtDuration(ms) {
+    const m = Math.max(0, Number(ms) || 0) / 60000
+    if (m < 1) return '不到 1 分钟'
+    if (m < 60) return Math.round(m) + ' 分钟'
+    const h = m / 60
+    if (h < 24) return Math.round(h * 10) / 10 + ' 小时'
+    const d = h / 24
+    if (d < 60) return Math.round(d * 10) / 10 + ' 天'
+    return Math.round(d) + ' 天（约 ' + Math.round(d / 30) + ' 个月）'
+  }
+
+  /** 每轮都放进提示词的「现在 / 距上次说话多久 / 怎么用变量思考」；gapInfo={ms,fromMs} 是本段对话开始时算出的间隔（整段对话期间保留） */
+  function timeContextText(nowMs, hasPrevSeen, gapInfo) {
+    const d = new Date(nowMs)
+    const wk = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()]
+    const parts = ['现在是 ' + fmtLocalTime(nowMs) + '（星期' + wk + '）。']
+    if (!hasPrevSeen) {
+      parts.push('没有更早的对话记录（这是留档以来第一次）。')
+    } else if (gapInfo && gapInfo.ms >= 30 * 60 * 1000) {
+      const lead = '距上次和对方说话已经过去 ' + fmtDuration(gapInfo.ms) + '（上次是 ' + fmtLocalTime(gapInfo.fromMs) + '）。'
+      parts.push(
+        gapInfo.ms >= 6 * 3600 * 1000
+          ? lead + '这段空白本身就是变量：久别重逢要自然注意到它（问候、关心、或提起这段间隔），不要假装刚刚还在聊。'
+          : lead + '自然地接着之前的话头，别假装没隔过这段时间。',
+      )
+    } else {
+      parts.push('距上次说话：刚刚（同一段连续对话）。')
+    }
+    parts.push(
+      '把记忆当观察素材来思考：回应前先主动抽变量、比变量——时间（记于何时、距今多久、上次对话隔了多久、现在还成立吗）、对象/事情（同一件事前后有没有变化）、内容（偏好/态度/约定/程度是否一致或矛盾）——对比之后，再决定是回答、应和还是发问。',
+    )
+    return parts.join('\n')
+  }
+
+  /** 一条记忆自带的变量标签：记于/上次提及/提及次数/重要度/类型 */
+  function noteTimeTag(note, nowMs) {
+    const created = Date.parse(note.createdAt || '') || 0
+    const last = Date.parse(note.lastMentionAt || note.lastUsedAt || note.createdAt || '') || created || nowMs
+    const idleD = Math.max(0, (nowMs - last) / 86400000)
+    const imp = clampInt(note.importance, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT)
+    const typeLabel = TYPE_LABEL[note.type] || note.type
+    return (
+      '记于 ' + fmtLocalTime(created || nowMs).slice(0, 10) +
+      ' · 上次提及 ' + (idleD < 1 ? '今天' : Math.round(idleD) + ' 天前') +
+      ' · 提及 ' + Math.max(0, Number(note.refer ?? note.accessCount ?? 0) || 0) + ' 次' +
+      ' · 重要 ' + imp + '/10 · ' + typeLabel
+    )
   }
 
   /** 注入时用的正文：优先概述，回退正文前 80 字 */
@@ -1006,9 +1242,10 @@ export function apply(ctx, config = {}) {
 
   function pickNotes() {
     const limits = state.limits
-    const ranked = state.memory.notes
-      .filter((n) => !n.deletedAt)
-      .map((n) => ({ n, s: score(n) }))
+    const alive = state.memory.notes.filter((n) => !n.deletedAt)
+    const degree = relationDegree(alive)
+    const ranked = alive
+      .map((n) => ({ n, s: score(n, degree.get(n.id) || 0) }))
       .filter((x) => x.s > 0.01)
       .sort((a, b) => b.s - a.s)
     const out = []
@@ -1024,13 +1261,87 @@ export function apply(ctx, config = {}) {
     return out
   }
 
+  /** 短标签：给「记忆链」用（不把整段正文写进链路） */
+  function shortLabel(n, max = 14) {
+    const s = displayText(n)
+    return s.length > max ? s.slice(0, max) + '…' : s
+  }
+
+  /** 种子 + 顺着关系链的联想邻居：先按遗忘曲线取 top（injectCount），再沿 relates 边带出最多 3 条直接邻居 */
+  function pickLinked() {
+    const limits = state.limits
+    const seeds = pickNotes()
+    const extras = []
+    const alive = state.memory.notes.filter((n) => !n.deletedAt)
+    if (!seeds.length || alive.length < 2) return { seeds, extras }
+    const graph = buildRelations(alive)
+    if (!graph.edges.length) return { seeds, extras }
+    const byId = new Map(alive.map((n) => [n.id, n]))
+    const degree = relationDegree(alive)
+    const scoreOf = new Map(alive.map((n) => [n.id, score(n, degree.get(n.id) || 0)]))
+    const pickedIds = new Set(seeds.map((n) => n.id))
+    const seedById = new Map(seeds.map((n) => [n.id, n]))
+    const cand = []
+    for (const e of graph.edges) {
+      let seed = null
+      let otherId = null
+      if (seedById.has(e.source) && !pickedIds.has(e.target)) { seed = seedById.get(e.source); otherId = e.target }
+      else if (seedById.has(e.target) && !pickedIds.has(e.source)) { seed = seedById.get(e.target); otherId = e.source }
+      if (!seed || !otherId || !byId.has(otherId)) continue
+      cand.push({ note: byId.get(otherId), from: seed, kind: e.kind, s: scoreOf.get(otherId) || 0 })
+    }
+    cand.sort((a, b) => b.s - a.s)
+    const seenExtra = new Set()
+    let chars = seeds.reduce((sum, n) => sum + displayText(n).length + 2, 0)
+    const EXTRA_MAX = 3
+    for (const c of cand) {
+      if (extras.length >= EXTRA_MAX) break
+      if (!(c.s > 0.01) || seenExtra.has(c.note.id)) continue
+      const len = displayText(c.note).length + 2
+      if (chars + len > limits.injectChars) continue
+      seenExtra.add(c.note.id)
+      extras.push({ note: c.note, from: c.from, kind: c.kind })
+      chars += len
+    }
+    return { seeds, extras }
+  }
+
+  /** 「记忆链」段：列出注入记忆之间的关系线（以及连到还没被注入的记忆的线） */
+  function chainLines(shownNotes, max = 10) {
+    const alive = state.memory.notes.filter((n) => !n.deletedAt)
+    const byId = new Map(alive.map((n) => [n.id, n]))
+    const shown = new Set(shownNotes.map((n) => n.id))
+    const graph = buildRelations(alive)
+    const inside = []
+    const outside = []
+    for (const e of graph.edges) {
+      const a = byId.get(e.source)
+      const b = byId.get(e.target)
+      if (!a || !b) continue
+      const aIn = shown.has(a.id)
+      const bIn = shown.has(b.id)
+      if (aIn && bIn) inside.push(`- 「${shortLabel(a)}」—[${e.kind}]→「${shortLabel(b)}」`)
+      else if (aIn || bIn) outside.push(`- 「${shortLabel(a)}」—[${e.kind}]→「${shortLabel(b)}」（没被注入的那条可调 soul_recall 带 memoryId 查看）`)
+    }
+    return inside.concat(outside).slice(0, max)
+  }
+
   function reinforce(list) {
     if (!list.length) return
+    const nowMs = Date.now()
+    const cur = state.souls[state.activeSoulId]
+    // 被想起/被提及的次数：同一段对话里（10 分钟内）多次组装提示词只算一次，避免一次回答内部多次调用就虚增
+    const lastAt = cur && cur.lastReinforceAt ? Date.parse(cur.lastReinforceAt) : NaN
+    if (Number.isFinite(lastAt) && nowMs - lastAt < 10 * 60 * 1000) return
     const now = nowIso()
     for (const n of list) {
-      n.accessCount = (n.accessCount || 0) + 1
+      const prev = n.accessCount || 0
+      n.accessCount = prev + 1
+      n.refer = Math.max(0, Number.isFinite(Number(n.refer)) ? Number(n.refer) : prev) + 1
       n.lastUsedAt = now
+      n.lastMentionAt = now
     }
+    if (cur) cur.lastReinforceAt = now
     persist()
   }
 
@@ -1061,14 +1372,18 @@ export function apply(ctx, config = {}) {
   }
 
   function trim() {
-    while (state.memory.notes.length > state.limits.maxNotes) {
+    // 容量只算「活着的」记忆：回收站里的软删除条目不占名额，也不该被拿来和正常记忆比分数
+    while (state.memory.notes.filter((n) => !n.deletedAt).length > state.limits.maxNotes) {
       // 基础类（约定 / 自我）不参与淘汰
       const pool = state.memory.notes
         .map((n, i) => ({ n, i }))
-        .filter((x) => x.n.type !== 'agreement' && x.n.type !== 'self')
+        .filter((x) => !x.n.deletedAt && x.n.type !== 'agreement' && x.n.type !== 'self')
       if (!pool.length) break
+      const deg = relationDegree(state.memory.notes.filter((n) => !n.deletedAt))
       let worst = pool[0]
-      for (const x of pool) if (score(x.n) < score(worst.n)) worst = x
+      for (const x of pool) {
+        if (score(x.n, deg.get(x.n.id) || 0) < score(worst.n, deg.get(worst.n.id) || 0)) worst = x
+      }
       // 文件模式下：淘汰要连文件一起进回收站，否则下次重建索引会复活
       if (filesMode()) {
         const owner = folderOwningNote(worst.n.id)
@@ -1081,6 +1396,35 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /** 「关联记忆」：把 Agent 给的 [{id,kind}] 并进 note.relates；只收本库里还活着、不是自己的记忆 */
+  function applyRelates(note, relates) {
+    const clean = cleanRelates(relates)
+    if (!clean.length) return
+    const alive = new Set(state.memory.notes.filter((n) => !n.deletedAt && n.id !== note.id).map((n) => n.id))
+    const existing = Array.isArray(note.relates) ? note.relates : []
+    const seen = new Set(existing.map((r) => r.id + '|' + r.kind))
+    const next = existing.slice()
+    for (const r of clean) {
+      if (!alive.has(r.id)) continue
+      const key = r.id + '|' + r.kind
+      if (seen.has(key)) continue
+      seen.add(key)
+      next.push({ id: r.id, kind: r.kind })
+      if (next.length >= 30) break
+    }
+    note.relates = next
+  }
+
+  /** 被提及一次：accessCount / refer 同时 +1，lastUsedAt / lastMentionAt 刷新为现在 */
+  function bumpMention(n) {
+    const now = nowIso()
+    const prev = n.accessCount || 0
+    n.accessCount = prev + 1
+    n.refer = Math.max(0, Number.isFinite(Number(n.refer)) ? Number(n.refer) : prev) + 1
+    n.lastUsedAt = now
+    n.lastMentionAt = now
+  }
+
   function addNote(text, type, importance, sessionId, force = false, opts = {}) {
     const clean = String(text || '').trim().replace(/\s+/g, ' ')
     if (!clean) return { ok: false, reason: 'empty' }
@@ -1089,15 +1433,15 @@ export function apply(ctx, config = {}) {
     if (!force && state.memory.eagerness === 'high') {
       const r = highRule()
       if (!r.types.includes(t)) return { ok: false, reason: 'type-off' }
-      if (clampInt(importance, 1, 5, 3) < r.minImportance) return { ok: false, reason: 'below-threshold' }
+      if (clampInt(importance, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT) < r.minImportance) return { ok: false, reason: 'below-threshold' }
     }
     const origin = opts.origin === 'user' ? 'U' : 'A'
     const summary = typeof opts.summary === 'string' && opts.summary.trim() ? opts.summary.trim().slice(0, 120) : null
 
     const exact = state.memory.notes.find((n) => !n.deletedAt && n.text.trim() === clean)
     if (exact) {
-      exact.accessCount = (exact.accessCount || 0) + 1
-      exact.lastUsedAt = nowIso()
+      bumpMention(exact)
+      applyRelates(exact, opts.relates)
       persist(true)
       return { ok: true, count: state.memory.notes.length, duplicate: true }
     }
@@ -1110,27 +1454,36 @@ export function apply(ctx, config = {}) {
       // 合并：保留主条目的 id / origin / createdAt
       if (clean.length > near.text.length) near.text = clean.slice(0, 400)
       if (summary && !near.summary) near.summary = summary
-      near.importance = Math.max(clampInt(near.importance, 1, 5, 3), clampInt(importance, 1, 5, 3))
-      near.accessCount = (near.accessCount || 0) + 1
-      near.lastUsedAt = nowIso()
+      near.importance = Math.max(
+        clampInt(near.importance, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT),
+        clampInt(importance, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT),
+      )
+      bumpMention(near)
+      applyRelates(near, opts.relates)
       persist(true)
       return { ok: true, count: state.memory.notes.length, merged: true }
     }
 
-    state.memory.notes.push({
+    const nowMs = Date.now()
+    const note = {
       id: nextId(origin),
       origin: origin === 'U' ? 'user' : 'agent',
       type: t,
       summary,
       text: clean.slice(0, 400),
-      importance: clampInt(importance, 1, 5, 3),
-      createdAt: nowIso(),
+      importance: clampInt(importance, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT),
+      createdAt: new Date(nowMs).toISOString(),
       lastUsedAt: null,
+      lastMentionAt: null,
       accessCount: 0,
+      refer: 0,
+      relates: [],
       mergedFrom: [],
       deletedAt: null,
       sessionId: typeof sessionId === 'string' ? sessionId : undefined,
-    })
+    }
+    applyRelates(note, opts.relates)
+    state.memory.notes.push(note)
     trim()
     persist(true)
     return { ok: true, count: state.memory.notes.length }
@@ -1164,34 +1517,55 @@ export function apply(ctx, config = {}) {
     // 单会话停用：这个灵魂被停用后不再注入人格与记忆（数据保留）
     const current = state.souls[state.activeSoulId]
     if (current && current.enabled === false) return ''
-    const picked = pickNotes()
+    const nowMs = Date.now()
+    const prevSeenMs = current && current.lastSeenAt ? Date.parse(current.lastSeenAt) : NaN
+    const hasPrevSeen = Number.isFinite(prevSeenMs) && prevSeenMs > 0
+    // 时间感分成「一段一段的对话」：间隔 ≥30 分钟算新的一段，这一段开始时算出的间隔会整段保留（提示词每一步重新组装，提醒不会丢）
+    let gapInfo = null
+    if (current) {
+      if (!hasPrevSeen) {
+        current.lastSeenAt = new Date(nowMs).toISOString()
+        current.lastGapMs = null
+        current.lastGapFrom = null
+        persist(true)
+      } else if (nowMs - prevSeenMs >= 30 * 60 * 1000) {
+        gapInfo = { ms: nowMs - prevSeenMs, fromMs: prevSeenMs }
+        current.lastGapMs = gapInfo.ms
+        current.lastGapFrom = new Date(prevSeenMs).toISOString()
+        current.lastSeenAt = new Date(nowMs).toISOString()
+        persist(true)
+      } else {
+        const savedMs = Number(current.lastGapMs) || 0
+        const savedFrom = current.lastGapFrom ? Date.parse(current.lastGapFrom) : NaN
+        if (savedMs >= 30 * 60 * 1000 && Number.isFinite(savedFrom)) gapInfo = { ms: savedMs, fromMs: savedFrom }
+        current.lastSeenAt = new Date(nowMs).toISOString()
+      }
+    }
+    const { seeds, extras } = pickLinked()
+    const picked = seeds.concat(extras.map((e) => e.note))
+    const timeTags = new Map(picked.map((n) => [n.id, noteTimeTag(n, nowMs)]))
     reinforce(picked)
     const lines = [personaText()]
-    // 实验性：教育段（约定/自我/主人准则当硬约束）
-    const ex = state.experimental
-    const exOn = !!(ex && ex.enabled)
-    if (exOn && ex.educate) {
-      const edu = composeEducation(state.memory.notes, state.persona)
-      if (edu.length) lines.push('', ...edu)
-    }
+    lines.push('', '## 时间感与变量', timeContextText(nowMs, hasPrevSeen, gapInfo))
     if (picked.length) {
       lines.push(
         '',
         '## 你们相处中你想起的事',
-        '下面这些是此刻浮上来的记忆，让它们自然影响语气和判断，不要逐条复述，也不要一次全说。',
-        ...picked.map((n) => `- ${displayText(n)}`),
+        '下面这些是此刻浮上来的记忆（前面标了它带的时间/次数/重要度/类型变量）。先别急着复述，把相关的记忆放在一起看、顺着关系想下去。',
+        ...seeds.map((n) => `- [${timeTags.get(n.id)}] ${displayText(n)}`),
+        ...extras.map((e) => `- [${timeTags.get(e.note.id)}] （顺着「${shortLabel(e.from)}」的关系「${e.kind}」联想到）${displayText(e.note)}`),
       )
+      const chain = chainLines(picked)
+      if (chain.length) {
+        lines.push(
+          '',
+          '## 记忆链（你自己之前连的联想关系）',
+          '记忆不是一条条孤立的：顺着下面的关系线去思考——因果（为什么/导致了什么）、变化（前后对比）、同类（有哪些共性）、矛盾或缺口（要不要核对、该不该发问）——把相关的记忆联系起来得出自己的判断，再决定回答、应和还是发问。',
+          ...chain,
+        )
+      }
     } else {
       lines.push('', '你还不太了解主人。先保持基础的样子，别急着编造过去。')
-    }
-    // 实验性：联想，把与已注入记忆相关但没被选中的 1–2 条带出来
-    if (exOn && ex.links && picked.length) {
-      try {
-        const extra = relatedNotes(state.memory.notes.filter((n) => !n.deletedAt), picked.map((n) => n.id), { limit: 2 })
-        if (extra.length) {
-          lines.push('', '## 相关的记忆', '这些跟上面有关，可以一起参考，不必刻意提起：', ...extra.map((x) => `- ${displayText(x.note)}`))
-        }
-      } catch {}
     }
     lines.push('', memoryInstruction())
     return lines.join('\n')
@@ -1297,7 +1671,15 @@ export function apply(ctx, config = {}) {
   const canWeb = !!(ctx.webServer && typeof ctx.webServer.register === 'function')
 
   if (canPrompt) {
-    ctx.effect(() => ctx.systemPrompt.section({ name: 'soul-grow', order, text: (c) => compose(c) }))
+    ctx.effect(() =>
+      ctx.systemPrompt.section({
+        name: 'soul-grow',
+        order,
+        // DSH 0.3.0 起插值默认开启：人格/记忆里可能带 {{...}}，这里必须关掉
+        interpolate: false,
+        text: (c) => compose(c),
+      }),
+    )
   } else {
     console.warn('[soul-grow] 当前 DSH 没有 systemPrompt.section，记忆不会注入提示词')
   }
@@ -1310,7 +1692,7 @@ export function apply(ctx, config = {}) {
         name: 'soul_note',
         description:
           '记下一件值得长期保留的事：主人的偏好或习惯、你们之间的约定、发生过的事件、事实，或你自己的看法。' +
-          '一句话说清。拿不准时优先记下来（重要度可给 1–2），漏掉比多一条更可惜；但同一件事不要重复记。',
+          '一句话说清。拿不准时优先记下来（重要度可给 3–6），漏掉比多一条更可惜；但同一件事不要重复记。',
         parameters: {
           type: 'object',
           properties: {
@@ -1320,7 +1702,21 @@ export function apply(ctx, config = {}) {
               enum: TYPES,
               description: 'fact 事实 / preference 偏好 / event 事件 / agreement 约定 / self 自我',
             },
-            importance: { type: 'integer', minimum: 1, maximum: 5, description: '1 边角料 – 5 很重要' },
+            importance: { type: 'integer', description: '1 边角料 – 10 很重要（1–10，默认 6）' },
+            relates: {
+              type: 'array',
+              description:
+                '可选：这条记忆与已有记忆的关系，由你自己判断并起名 [{id, kind}]。kind 是任意非空文字（如 因果 / 包含 / 导致 / 喜欢 / 启发 / 矛盾 / 系列…），不限于固定几种；关系只在不同记忆之间（id 不能是本条自己）。',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: '已有记忆的编号，例如 A-2026-12-20-19-00-0001' },
+                  kind: { type: 'string', description: '你给这段关系起的名字（任意非空文字，最长 30 字）' },
+                },
+                required: ['id', 'kind'],
+                additionalProperties: false,
+              },
+            },
           },
           required: ['note'],
           additionalProperties: false,
@@ -1357,7 +1753,8 @@ export function apply(ctx, config = {}) {
         },
         async execute(args, exec) {
           const a = args || {}
-          const r = addNote(a.note, a.type, a.importance, exec && exec.agent ? String(exec.agent.id) : undefined)
+          const sid = exec && exec.agent ? String(exec.agent.id) : undefined
+          const r = addNote(a.note, a.type, a.importance, sid, false, { relates: a.relates })
           store.audit({ actor: 'agent', action: 'note.note', type: a.type, detail: r })
           return r
         },
@@ -1366,9 +1763,100 @@ export function apply(ctx, config = {}) {
 
     ctx.effect(() =>
       canTools && ctx.tools.register({
+        name: 'soul_relate',
+        description:
+          '给两条已有记忆连线 / 取消连线。关系由你自己判断、自己命名：kind 是任意非空文字（如 因果、包含、导致、喜欢、启发、矛盾、系列…），不限于固定几种。' +
+          '只作用于当前记忆库里还活着的记忆；from 不能等于 to。已有关系再连一次不会重复。',
+        parameters: {
+          type: 'object',
+          properties: {
+            from: { type: 'string', description: '起点记忆编号（关系记在这条记忆的 relates 上）' },
+            to: { type: 'string', description: '目标记忆编号' },
+            kind: { type: 'string', description: '你自己起的关系名（任意非空文字，最长 30 字）' },
+            remove: { type: 'boolean', description: '可选：true 表示取消这条关系（默认 false = 添加）' },
+          },
+          required: ['from', 'to', 'kind'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: {
+            type: 'object',
+            properties: {
+              ok: { type: 'boolean' },
+              from: { type: 'string' },
+              to: { type: 'string' },
+              kind: { type: 'string' },
+              reason: { type: 'string' },
+              relates: { type: 'integer' },
+            },
+            required: ['ok'],
+            additionalProperties: false,
+          },
+          render: (a, v) =>
+            TEXT(
+              v.ok
+                ? (a && a.remove ? '已取消关系：' : '已连线：') + (v.from || '') + ' —[' + (v.kind || '') + ']→ ' + (v.to || '')
+                : v.reason === 'same'
+                  ? 'from 和 to 是同一条记忆，记忆不能和自己有关系。'
+                  : v.reason === 'bad-from' || v.reason === 'bad-to'
+                    ? '找不到这两条记忆，关系没加上。'
+                    : v.reason === 'empty-kind'
+                      ? '关系名（kind）不能为空，自己起一个。'
+                      : v.reason === 'too-many'
+                        ? '这条记忆的关系太多了（上限 30 条）。'
+                        : '关系没改成功。',
+            ),
+        },
+        async execute(args) {
+          const a = args || {}
+          const from = String(a.from || '').trim()
+          const to = String(a.to || '').trim()
+          let kind = typeof a.kind === 'string' ? a.kind.replace(/\s+/g, ' ').trim() : ''
+          if (kind.length > RELATION_KIND_MAX) kind = kind.slice(0, RELATION_KIND_MAX)
+          const aliveNotes = state.memory.notes.filter((n) => !n.deletedAt)
+          const src = aliveNotes.find((n) => n.id === from)
+          const dst = aliveNotes.find((n) => n.id === to)
+          let r
+          if (!kind) r = { ok: false, reason: 'empty-kind' }
+          else if (!from || !src) r = { ok: false, reason: 'bad-from' }
+          else if (!to || !dst) r = { ok: false, reason: 'bad-to' }
+          else if (from === to) r = { ok: false, reason: 'same' }
+          else {
+            const before = Array.isArray(src.relates) ? src.relates : []
+            const exists = before.some((x) => x && x.id === to && String(x.kind).trim() === kind)
+            if (a.remove) {
+              src.relates = before.filter((x) => !(x && x.id === to && String(x.kind).trim() === kind))
+              persist(true)
+              r = { ok: true, from, to, kind, relates: src.relates.length }
+            } else if (exists) {
+              r = { ok: true, from, to, kind, relates: before.length }
+            } else if (before.length >= 30) {
+              r = { ok: false, reason: 'too-many' }
+            } else {
+              src.relates = before.concat([{ id: to, kind }])
+              persist(true)
+              r = { ok: true, from, to, kind, relates: src.relates.length }
+            }
+          }
+          store.audit({ actor: 'agent', action: 'note.relate', detail: { from, to, kind, ok: r.ok, remove: !!a.remove } })
+          return r
+        },
+      }),
+    )
+
+    ctx.effect(() =>
+      canTools && ctx.tools.register({
         name: 'soul_recall',
-        description: '查看你当前的人格、记忆准则，以及此刻最容易想起的几条记忆。',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        description:
+          '查看人格、准则与最容易想起的几条记忆（每条带时间/次数/重要度/类型变量，并顺着关系链带出相关记忆）。可选：keyword 按关键词找相关记忆；memoryId 以某条记忆为中心，返回它和它的关系邻居（带关系名）。用来主动联想、对比。',
+        parameters: {
+          type: 'object',
+          properties: {
+            keyword: { type: 'string', description: '可选：按关键词找相关记忆（匹配正文/摘要）' },
+            memoryId: { type: 'string', description: '可选：以这条记忆为中心，返回它和与它有关系的记忆' },
+          },
+          additionalProperties: false,
+        },
         output: {
           schema: {
             type: 'object',
@@ -1388,13 +1876,50 @@ export function apply(ctx, config = {}) {
               ),
             ),
         },
-        async execute() {
-          return {
-            persona: personaText(),
-            eagerness: state.memory.eagerness,
-            count: state.memory.notes.length,
-            notes: pickNotes().map((n) => displayText(n)),
+        async execute(args) {
+          const a = args || {}
+          const nowMs = Date.now()
+          const alive = state.memory.notes.filter((n) => !n.deletedAt)
+          const byId = new Map(alive.map((n) => [n.id, n]))
+          const base = () => ({ persona: personaText(), eagerness: state.memory.eagerness, count: state.memory.notes.length })
+          const tag = (n, prefix) => (prefix ? prefix + ' ' : '') + `[${noteTimeTag(n, nowMs)}] ${displayText(n)}`
+          const mid = typeof a.memoryId === 'string' ? a.memoryId.trim() : ''
+          const kwRaw = typeof a.keyword === 'string' ? a.keyword.trim() : ''
+          const kw = kwRaw.toLowerCase()
+          if (mid) {
+            const center = byId.get(mid)
+            if (!center) return Object.assign(base(), { notes: [`找不到记忆 ${mid}（可能编号不对/已删除）。`] })
+            const graph = buildRelations(alive)
+            const out = [tag(center, '（中心记忆）')]
+            const seen = new Set()
+            for (const e of graph.edges) {
+              let otherId = null
+              if (e.source === center.id) otherId = e.target
+              else if (e.target === center.id) otherId = e.source
+              if (!otherId || !byId.has(otherId)) continue
+              const key = otherId + '|' + e.kind
+              if (seen.has(key)) continue
+              seen.add(key)
+              out.push(tag(byId.get(otherId), `（关系：${e.kind}）`))
+            }
+            return Object.assign(base(), { notes: out.slice(0, 30) })
           }
+          if (kw) {
+            const degree = relationDegree(alive)
+            const hits = alive
+              .filter((n) => (String(n.text || '') + ' ' + String(n.summary || '')).toLowerCase().includes(kw))
+              .map((n) => ({ n, s: score(n, degree.get(n.id) || 0) }))
+              .filter((x) => x.s > 0.01)
+              .sort((x, y) => y.s - x.s)
+              .slice(0, 15)
+            return Object.assign(base(), {
+              notes: hits.length ? hits.map(({ n }) => tag(n, `（命中：${kwRaw}）`)) : [`没有找到包含「${kwRaw}」的记忆。`],
+            })
+          }
+          const { seeds, extras } = pickLinked()
+          const out = seeds.map((n) => tag(n))
+          for (const e of extras) out.push(tag(e.note, `（顺着「${shortLabel(e.from)}」的关系「${e.kind}」联想到）`))
+          return Object.assign(base(), { notes: out })
         },
       }),
     )
@@ -1551,10 +2076,22 @@ export function apply(ctx, config = {}) {
   }
 
   function snapshot() {
+    const aliveNotes = state.memory.notes.filter((n) => !n.deletedAt)
+    const graph = buildRelations(aliveNotes)
+    const degree = new Map()
+    for (const [id, m] of graph.adj) degree.set(id, m.size)
     const ranked = state.memory.notes
-      .map((n) => ({ ...n, score: Number(score(n).toFixed(3)) }))
+      .map((n) => {
+        const deg = degree.get(n.id) || 0
+        return {
+          ...n,
+          relate: deg,
+          degree: Number(memoryDegree(n, deg).toFixed(3)),
+          score: Number(score(n, deg).toFixed(3)),
+        }
+      })
       .sort((a, b) => b.score - a.score)
-    const alive = state.memory.notes.filter((n) => !n.deletedAt).length
+    const alive = aliveNotes.length
     const warning =
       alive >= Math.floor(state.limits.maxNotes * 0.8)
         ? `记忆快满了（${alive}/${state.limits.maxNotes}）`
@@ -1595,9 +2132,15 @@ export function apply(ctx, config = {}) {
         proposal: state.persona.proposal,
         history: state.persona.history,
       },
-      memory: { eagerness: state.memory.eagerness, bias: state.memory.bias, highRule: highRule(), notes: ranked },
+      memory: {
+        eagerness: state.memory.eagerness,
+        bias: state.memory.bias,
+        highRule: highRule(),
+        curve: curveCfg(),
+        notes: ranked,
+      },
+      relations: { edges: graph.edges, kinds: graph.kinds, labels: RELATION_LABEL },
       limits: state.limits,
-      experimental: state.experimental,
       storage: state.storage || { externalDir: '' },
       storageStatus: store.status(),
       pluginDir: PLUGIN_DIR,
@@ -1780,19 +2323,27 @@ export function apply(ctx, config = {}) {
       }
       const topN = Math.min(50, Math.max(1, param('top', 15)))
       const bottomN = Math.min(50, Math.max(0, param('bottom', 5)))
-      const ranked = state.memory.notes
-        .filter((n) => !n.deletedAt)
-        .map((n) => ({
-          id: n.id,
-          type: n.type,
-          importance: n.importance,
-          summary: n.summary || null,
-          text: String(n.text || '').slice(0, 160),
-          createdAt: n.createdAt || null,
-          lastUsedAt: n.lastUsedAt || null,
-          accessCount: n.accessCount || 0,
-          score: Number(score(n).toFixed(3)),
-        }))
+      const aliveNotes = state.memory.notes.filter((n) => !n.deletedAt)
+      const degree = relationDegree(aliveNotes)
+      const ranked = aliveNotes
+        .map((n) => {
+          const deg = degree.get(n.id) || 0
+          return {
+            id: n.id,
+            type: n.type,
+            importance: n.importance,
+            summary: n.summary || null,
+            text: String(n.text || '').slice(0, 160),
+            createdAt: n.createdAt || null,
+            lastUsedAt: n.lastUsedAt || null,
+            lastMentionAt: n.lastMentionAt || null,
+            accessCount: n.accessCount || 0,
+            refer: n.refer ?? n.accessCount ?? 0,
+            relate: deg,
+            degree: Number(memoryDegree(n, deg).toFixed(3)),
+            score: Number(score(n, deg).toFixed(3)),
+          }
+        })
         .sort((a, b) => b.score - a.score)
       const top = ranked.slice(0, topN)
       const topIds = new Set(top.map((n) => n.id))
@@ -1801,6 +2352,59 @@ export function apply(ctx, config = {}) {
         .slice(-bottomN)
         .reverse()
       return json(res, 200, { ok: true, total: ranked.length, top, bottom })
+    }
+    // v2.6.0 记忆网络图数据（右侧栏「记忆网络」面板用）：?sessionId=<id> 指定会话对应的灵魂；找不到就回退到当前激活的
+    if (path === '/soul-grow/api/graph' && req.method === 'GET') {
+      const qs = (req.url || '').split('?')[1] || ''
+      let sid = ''
+      try {
+        sid = decodeURIComponent((/(?:^|&)sessionId=([^&]*)/.exec(qs) || [])[1] || '')
+      } catch {}
+      const target = sid ? soulForSession(sid) : null
+      const prev = state.activeSoulId
+      if (target && target.id !== prev) state.activeSoulId = target.id
+      try {
+        const aliveNotes = state.memory.notes.filter((n) => !n.deletedAt)
+        const graph = buildRelations(aliveNotes)
+        const degree = new Map()
+        for (const [id, m] of graph.adj) degree.set(id, m.size)
+        const notes = aliveNotes.map((n) => {
+          const deg = degree.get(n.id) || 0
+          return {
+            id: n.id,
+            type: n.type,
+            summary: n.summary || null,
+            text: String(n.text || '').slice(0, 200),
+            importance: n.importance,
+            refer: n.refer ?? n.accessCount ?? 0,
+            lastMentionAt: n.lastMentionAt || null,
+            relates: n.relates || [],
+            relate: deg,
+            degree: Number(memoryDegree(n, deg).toFixed(3)),
+            score: Number(score(n, deg).toFixed(3)),
+          }
+        })
+        return json(res, 200, {
+          ok: true,
+          sessionId: sid || null,
+          soulId: state.activeSoulId,
+          soulName: (state.souls[state.activeSoulId] || {}).name || '',
+          // 中心的「自己信息」：当前灵魂的人格文本（用于网络图最中心的自节点）
+          persona: {
+            name: (state.souls[state.activeSoulId] || {}).name || '',
+            effective: personaText(),
+            traits: state.persona.traits || null,
+          },
+          alive: notes.length,
+          notes,
+          edges: graph.edges,
+          kinds: graph.kinds,
+          labels: RELATION_LABEL,
+          curve: curveCfg(),
+        })
+      } finally {
+        state.activeSoulId = prev
+      }
     }
     // 用系统默认程序打开某条记忆文件
     if (path === '/soul-grow/api/open' && req.method === 'POST') {
@@ -1829,10 +2433,9 @@ export function apply(ctx, config = {}) {
       'soul.create',
       'soul.delete',
       'soul.enable',
-      'soul.group',
-      'soul.ungroup',
-      'group.dissolve',
       'sessions.sync',
+      'relate.add',
+      'relate.remove',
     ])
     const brief =
       action === 'add' && typeof body.note === 'string'
@@ -1848,27 +2451,89 @@ export function apply(ctx, config = {}) {
       quiet: SELF_AUDITED.has(action),
     })
     switch (action) {
-      case 'experimental': {
-        state.experimental = normalizeExperimental(body.experimental)
-        persist(true)
-        return json(res, 200, snapshot())
-      }
-      case 'experimental.tick': {
-        // store 顶层没有 auditDir，从 status() 取
-        const logs = (store.status && store.status()) || {}
-        const r = tickDiary({ auditDir: logs.auditDir || '' }, state.memory.notes, state)
-        state.experimental = normalizeExperimental(state.experimental)
-        state.experimental.lastTickAt = nowIso()
-        if (r.diary) state.experimental.lastDiary = r.diary
-        persist(true)
-        return json(res, 200, { ...snapshot(), tick: r })
-      }
       case 'add': {
         const last = addNote(body.note, body.type, body.importance, undefined, true, {
           origin: 'user',
           summary: body.summary,
         })
         return json(res, 200, { ...snapshot(), last })
+      }
+      case 'relate.add': {
+        // 用户主动连线：关系名自己起（任意非空文本）；可带 sessionId（右侧栏面板）指定会话对应的灵魂
+        const sidReq = typeof body.sessionId === 'string' ? body.sessionId : ''
+        const targetSoul = sidReq ? soulForSession(sidReq) : null
+        const prevActive = state.activeSoulId
+        if (targetSoul && targetSoul.id !== prevActive) state.activeSoulId = targetSoul.id
+        let needPersist = false
+        let payload
+        try {
+          const from = String(body.from || '').trim()
+          const to = String(body.to || '').trim()
+          let kind = typeof body.kind === 'string' ? body.kind.replace(/\s+/g, ' ').trim() : ''
+          if (kind.length > RELATION_KIND_MAX) kind = kind.slice(0, RELATION_KIND_MAX)
+          const aliveNotes = state.memory.notes.filter((n) => !n.deletedAt)
+          const src = aliveNotes.find((n) => n.id === from)
+          const dst = aliveNotes.find((n) => n.id === to)
+          let r
+          if (!kind) r = { ok: false, reason: 'empty-kind' }
+          else if (!from || !src) r = { ok: false, reason: 'bad-from' }
+          else if (!to || !dst) r = { ok: false, reason: 'bad-to' }
+          else if (from === to) r = { ok: false, reason: 'same' }
+          else {
+            const before = Array.isArray(src.relates) ? src.relates : []
+            const exists = before.some((x) => x && x.id === to && String(x.kind).trim() === kind)
+            if (exists) r = { ok: true, from, to, kind, exists: true }
+            else if (before.length >= 30) r = { ok: false, reason: 'too-many' }
+            else {
+              src.relates = before.concat([{ id: to, kind }])
+              needPersist = true
+              r = { ok: true, from, to, kind }
+            }
+          }
+          store.audit({ actor: 'user', action: 'note.relate', detail: { from, to, kind, ok: r.ok, by: 'user' } })
+          payload = { ...snapshot(), relateResult: r }
+        } finally {
+          // 先还原当前激活灵魂，再落盘：否则带 sessionId 的调用会把持久化的 activeSoulId 偷换成目标灵魂
+          state.activeSoulId = prevActive
+        }
+        if (needPersist) persist(true)
+        return json(res, 200, payload)
+      }
+      case 'relate.remove': {
+        // 用户主动解除关系：图上不分方向，两端 relates 里同 kind 的都移除
+        const sidReq = typeof body.sessionId === 'string' ? body.sessionId : ''
+        const targetSoul = sidReq ? soulForSession(sidReq) : null
+        const prevActive = state.activeSoulId
+        if (targetSoul && targetSoul.id !== prevActive) state.activeSoulId = targetSoul.id
+        let needPersist = false
+        let payload
+        try {
+          const from = String(body.from || '').trim()
+          const to = String(body.to || '').trim()
+          const kind = typeof body.kind === 'string' ? body.kind.replace(/\s+/g, ' ').trim() : ''
+          const aliveNotes = state.memory.notes.filter((n) => !n.deletedAt)
+          const src = aliveNotes.find((n) => n.id === from)
+          const dst = aliveNotes.find((n) => n.id === to)
+          let removed = 0
+          if (src && dst && from !== to && kind) {
+            const strip = (note, otherId) => {
+              const before = Array.isArray(note.relates) ? note.relates : []
+              const next = before.filter((x) => !(x && x.id === otherId && String(x.kind).trim() === kind))
+              removed += before.length - next.length
+              note.relates = next
+            }
+            strip(src, to)
+            strip(dst, from)
+            if (removed) needPersist = true
+          }
+          const r = { ok: removed > 0, reason: removed > 0 ? undefined : 'not-found', removed, from, to, kind }
+          store.audit({ actor: 'user', action: 'note.relate', detail: { from, to, kind, ok: r.ok, removed, by: 'user' } })
+          payload = { ...snapshot(), relateResult: r }
+        } finally {
+          state.activeSoulId = prevActive
+        }
+        if (needPersist) persist(true)
+        return json(res, 200, payload)
       }
       case 'update': {
         const hit = findNote(String(body.id || ''))
@@ -1877,7 +2542,7 @@ export function apply(ctx, config = {}) {
           if (typeof body.text === 'string' && body.text.trim()) n.text = body.text.trim().slice(0, 400)
           if (typeof body.summary === 'string') n.summary = body.summary.trim().slice(0, 120) || null
           if (TYPES.includes(body.type)) n.type = body.type
-          if (body.importance !== undefined) n.importance = clampInt(body.importance, 1, 5, 3)
+          if (body.importance !== undefined) n.importance = clampInt(body.importance, 1, IMPORTANCE_MAX, IMPORTANCE_DEFAULT)
           persist(true)
         }
         return json(res, 200, snapshot())
@@ -1948,38 +2613,44 @@ export function apply(ctx, config = {}) {
         return json(res, 200, { ...snapshot(), rebuilt: entries })
       }
       case 'files.migrate': {
-        // 记忆库搬家：先复制 → 核对条数 → 才切配置；旧目录改名保留，任何一步失败都不动原库
+        // 单库搬家：只搬当前会话这一个分库；总库和其他分库都不动
+        const folderId = String(body.folderId || '')
+        if (!folderId || !state.folders[folderId]) {
+          return json(res, 200, { ok: false, reason: 'no-folder', error: '请从某个会话的设置页发起迁移' })
+        }
+        if (!filesMode()) {
+          return json(res, 200, { ok: false, reason: 'json-mode', error: '当前是 JSON 模式，记忆存在 state.json 里，先切到文件模式再搬' })
+        }
+        const folder = state.folders[folderId]
         const target = typeof body.targetDir === 'string' ? body.targetDir.trim() : ''
         if (!target) return json(res, 200, { ok: false, reason: 'no-target', error: '请先选一个目标文件夹' })
         if (!isAbsolute(target)) {
           return json(res, 200, { ok: false, reason: 'relative', error: '目标位置要填完整路径，例如 D:\\soul-grow-memory' })
         }
-        if (!filesMode()) {
-          return json(res, 200, {
-            ok: false,
-            reason: 'json-mode',
-            error: '当前是 JSON 模式，记忆存在 state.json 里，先切到文件模式再搬',
-          })
+        // 先把内存里最新的记忆落到这个库
+        const lib = libFor(folderId)
+        lib.ensure()
+        flushToFiles()
+        const dirName = folder.dir || ensureFolderDir(folder)
+        const from = resolve(join(folderRootOf(folder), dirName))
+        const to = resolve(join(target, dirName))
+        const parentNow = resolve(folderRootOf(folder))
+        if (resolve(target) === parentNow) {
+          return json(res, 200, { ok: false, reason: 'same-dir', error: '目标位置就是现在的位置' })
         }
-        const from = resolve(memoryRoot())
-        const to = resolve(target)
-        if (from === to) return json(res, 200, { ok: false, reason: 'same-dir', error: '目标位置就是现在的位置' })
-        if (isWithin(from, to) || isWithin(to, from)) {
-          return json(res, 200, { ok: false, reason: 'nested', error: '目标不能是记忆库内部目录，也不能是它的上级目录' })
+        const libRootNow = resolve(memoryRoot())
+        if (isWithin(from, to) || isWithin(to, from) || isWithin(libRootNow, to)) {
+          return json(res, 200, { ok: false, reason: 'nested', error: '目标不能落在记忆库内部，也不能是当前库的上级目录' })
         }
-        if (existsSync(to)) {
+        if (existsSync(target)) {
           let entries = []
           try {
-            entries = readdirSync(to)
+            entries = readdirSync(target)
           } catch {}
           if (entries.length) {
             return json(res, 200, { ok: false, reason: 'not-empty', error: '目标文件夹不是空的，为防覆盖请换个空文件夹' })
           }
         }
-        // 先把内存里最新的记忆落到旧库，再按文件搬
-        // 先把内存里最新的记忆落到各库，再整根搬家
-        for (const { lib } of libsOf()) lib.ensure()
-        flushToFiles()
         const listMd = (dir) => {
           try {
             return readdirSync(dir).filter((f) => f.endsWith('.md'))
@@ -1987,27 +2658,15 @@ export function apply(ctx, config = {}) {
             return []
           }
         }
-        const plan = libsOf().map(({ folder, lib }) => ({
-          folderId: folder.id,
-          from: lib.paths.root,
-          to: join(to, folder.dir || folder.id),
-          count: listMd(join(lib.paths.root, 'notes')).length,
-        }))
-        const wantTotal = plan.reduce((a, p) => a + p.count, 0)
+        const want = listMd(join(from, 'notes')).length
         const madeByUs = !existsSync(to)
         try {
-          for (const p of plan) {
-            mkdirSync(join(p.to, 'notes'), { recursive: true })
-            mkdirSync(join(p.to, '.deleted'), { recursive: true })
-            for (const f of listMd(join(p.from, 'notes'))) copyFileSync(join(p.from, 'notes', f), join(p.to, 'notes', f))
-            for (const f of listMd(join(p.from, '.deleted'))) {
-              copyFileSync(join(p.from, '.deleted', f), join(p.to, '.deleted', f))
-            }
-          }
-          const gotTotal = plan.reduce((a, p) => a + listMd(join(p.to, 'notes')).length, 0)
-          if (gotTotal !== wantTotal) {
-            throw new Error('条数对不上：目标 ' + gotTotal + ' 个文件，原库 ' + wantTotal + ' 个')
-          }
+          mkdirSync(join(to, 'notes'), { recursive: true })
+          mkdirSync(join(to, '.deleted'), { recursive: true })
+          for (const f of listMd(join(from, 'notes'))) copyFileSync(join(from, 'notes', f), join(to, 'notes', f))
+          for (const f of listMd(join(from, '.deleted'))) copyFileSync(join(from, '.deleted', f), join(to, '.deleted', f))
+          const got = listMd(join(to, 'notes')).length
+          if (got !== want) throw new Error('条数对不上：目标 ' + got + ' 个文件，原库 ' + want + ' 个')
         } catch (e) {
           if (madeByUs) {
             try {
@@ -2016,7 +2675,7 @@ export function apply(ctx, config = {}) {
           }
           return json(res, 200, { ok: false, reason: 'copy-failed', error: '复制失败：' + String((e && e.message) || e) })
         }
-        // 核对通过才切配置；旧根目录改名保留，随时能拿回来
+        // 核对通过才切配置；旧分库改名保留，随时能拿回来
         const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
         let keptAt = null
         try {
@@ -2026,19 +2685,15 @@ export function apply(ctx, config = {}) {
             keptAt = bak
           }
         } catch {}
-        useLibraryRoot(to)
         state.storage = state.storage || {}
-        state.storage.kind = 'files'
-        state.storage.memoryDir = to
-        for (const { lib } of libsOf()) lib.ensure()
+        state.storage.folderRoots = state.storage.folderRoots || {}
+        state.storage.folderRoots[folderId] = target
+        libCache.delete(String(folderId))
         hashCache.clear()
         hydrateFromFiles()
         persist(true)
-        store.audit({ actor: 'user', action: 'files.migrate', detail: { from, to, keptAt, notes: wantTotal } })
-        return json(res, 200, {
-          ...snapshot(),
-          migration: { ok: true, from, to, keptAt, notes: wantTotal },
-        })
+        store.audit({ actor: 'user', action: 'files.migrate', detail: { folder: folderId, from, to, keptAt, notes: want } })
+        return json(res, 200, { ...snapshot(), migration: { ok: true, folderId, from, to, keptAt, notes: want } })
       }
       case 'backup.full': {
         // 整机备份：配置 state.json + 整个记忆库（notes/personal/.index/.deleted）一起复制到目标目录
@@ -2284,84 +2939,6 @@ export function apply(ctx, config = {}) {
         }
         return json(res, 200, { ...snapshot(), sync: { renamed, pruned, removedLibraries } })
       }
-      case 'group.dissolve': {
-        const fid = String(body.folderId || '')
-        const folder = state.folders[fid]
-        if (!folder) return json(res, 200, { ok: false, reason: 'not-found' })
-        const members = (folder.soulIds || []).map((id) => state.souls[id]).filter(Boolean)
-        if (members.length <= 1) return json(res, 200, { ok: false, reason: 'not-a-group' })
-        const keep = members[0]
-        keep.folderId = fid
-        folder.soulIds = [keep.id]
-        if (typeof folder.name !== 'string' || !folder.name.trim() || / \+ /.test(folder.name)) {
-          folder.name = keep.name + ' 的记忆'
-        }
-        const detached = []
-        for (const s of members.slice(1)) {
-          const nf = {
-            id: 'f' + Math.random().toString(36).slice(2, 8),
-            name: s.name + ' 的记忆',
-            notes: [],
-            soulIds: [s.id],
-          }
-          state.folders[nf.id] = nf
-          s.folderId = nf.id
-          detached.push(s.id)
-        }
-        persist(true)
-        store.audit({ actor: 'user', action: 'group.dissolve', detail: { folder: fid, kept: keep.id, detached } })
-        return json(res, 200, snapshot())
-      }
-      case 'soul.group': {
-        const ids = Array.isArray(body.sessionIds)
-          ? body.sessionIds.filter((x) => typeof x === 'string' && x).slice(0, 50)
-          : []
-        if (ids.length < 2) return json(res, 200, { ok: false, reason: 'need-two' })
-        const titles = Array.isArray(body.sessionTitles) ? body.sessionTitles : []
-        const souls = ids.map((sid, i) => ensureSoulFor(sid, titles[i]))
-        const targetId = souls[0].folderId
-        if (!state.folders[targetId]) {
-          state.folders[targetId] = { id: targetId, name: '共享记忆', notes: [], soulIds: [] }
-        }
-        const target = state.folders[targetId]
-        for (const s of souls.slice(1)) {
-          const f = state.folders[s.folderId]
-          if (f && f.id !== targetId) {
-            // 合并记忆到共享文件夹
-            for (const n of f.notes) target.notes.push(n)
-            f.soulIds = f.soulIds.filter((x) => x !== s.id)
-            if (!f.soulIds.length) delete state.folders[f.id]
-          }
-          s.folderId = targetId
-        }
-        target.soulIds = souls.map((s) => s.id)
-        if (typeof body.name === 'string' && body.name.trim()) target.name = body.name.trim().slice(0, 40)
-        else target.name = souls.map((s) => s.name).join(' + ').slice(0, 40)
-        state.activeSoulId = souls[0].id
-        persist(true)
-        store.audit({ actor: 'user', action: 'soul.group', detail: { sessions: ids, folder: targetId } })
-        return json(res, 200, snapshot())
-      }
-      case 'soul.ungroup': {
-        const sid = String(body.sessionId || '')
-        const soul = soulForSession(sid)
-        if (!soul) return json(res, 200, { ok: false, reason: 'not-found' })
-        const folder = state.folders[soul.folderId]
-        if (!folder || folder.soulIds.length <= 1) return json(res, 200, snapshot())
-        const newFolder = {
-          id: 'f' + Math.random().toString(36).slice(2, 8),
-          name: soul.name + ' 的记忆',
-          // 复制一份记忆，但重新发号——编号在整份 state 内必须唯一，直接拷 id 会和组里撞号
-          notes: folder.notes.map((n) => ({ ...JSON.parse(JSON.stringify(n)), id: nextId(n.origin === 'user' ? 'U' : 'A') })),
-          soulIds: [soul.id],
-        }
-        state.folders[newFolder.id] = newFolder
-        folder.soulIds = folder.soulIds.filter((x) => x !== soul.id)
-        soul.folderId = newFolder.id
-        persist(true)
-        store.audit({ actor: 'user', action: 'soul.ungroup', detail: { session: sid } })
-        return json(res, 200, snapshot())
-      }
       case 'soul.create': {
         const name = String(body.name || '').trim().slice(0, 40) || '新智能体'
         const soul = newSoul({ name })
@@ -2450,12 +3027,16 @@ export function apply(ctx, config = {}) {
         state.limits.maxNotes = clampInt(l.maxNotes, 1, MAX_LIMIT, state.limits.maxNotes)
         state.limits.injectCount = clampInt(l.injectCount, 1, 20, state.limits.injectCount)
         state.limits.injectChars = clampInt(l.injectChars, 100, 4000, state.limits.injectChars)
-        if (l.retentionK !== undefined) {
-          const k = Number(l.retentionK)
-          if (Number.isFinite(k)) state.limits.retentionK = Math.min(3, Math.max(0.5, k))
-        }
         trim()
         persist(true)
+        return json(res, 200, snapshot())
+      }
+      case 'curve': {
+        // v2.6.0：遗忘曲线系数（n/m/p/q/base…）可调；未知字段忽略，越界值被夹回合法区间
+        if (body.curve && typeof body.curve === 'object') {
+          state.memory.curve = normalizeCurve(Object.assign({}, state.memory.curve, body.curve))
+          persist(true)
+        }
         return json(res, 200, snapshot())
       }
       case 'persona': {
@@ -2484,7 +3065,7 @@ export function apply(ctx, config = {}) {
         if (body.rule && typeof body.rule === 'object') {
           const r = body.rule
           state.memory.highRule = {
-            minImportance: clampInt(r.minImportance, 1, 5, DEFAULT_HIGH_RULE.minImportance),
+            minImportance: clampInt(r.minImportance, 1, IMPORTANCE_MAX, DEFAULT_HIGH_RULE.minImportance),
             types: Array.isArray(r.types) ? r.types.filter((t) => TYPES.includes(t)) : DEFAULT_HIGH_RULE.types.slice(),
             maxPerTurn: clampInt(r.maxPerTurn, 1, 5, DEFAULT_HIGH_RULE.maxPerTurn),
           }

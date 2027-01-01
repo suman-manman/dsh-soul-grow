@@ -1,8 +1,8 @@
 // Settings page for dsh-soul-grow v2.3: 两页结构
-//   第一页：选择更改项（单智能体 / 智能体组）
+//   第一页：选择会话（一个会话就是一个智能体）
 //   第二页：基础记忆 / 基础性格 / 记忆调节 / 记忆 / 存储位置
 window.__ModuleLoader__.load({
-  id: 'soul-grow',
+  id: 'soul-grow-260',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -20,6 +20,11 @@ window.__ModuleLoader__.load({
       pickFolder: () =>
         fetch('/soul-grow/api/pick-folder', { method: 'POST', credentials: 'same-origin' }).then((r) => r.json()),
     }
+
+    // 右侧栏「记忆网络」tab（v2.6.0 外显）：kind / 定义 id / 导航服务引用
+    const NAV_KIND = 'soul-grow-network'
+    const TAB_ID = 'soul-grow-260-network'
+    const nav = { sidebarRight: null }
 
     const C = {
       text: 'var(--dsw-alias-label-primary, inherit)',
@@ -101,6 +106,620 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---------- 记忆网络可视化（v2.6.0）：纯 JS 力导向布局 + SVG，零依赖 ----------
+    // 记忆点：颜色 + 形状一起区分旧五类记忆分类（见 TYPE_COLOR）；关系连线按关系名自动配色。
+    // 关系由 Agent 自己判断、自己起名（不限于固定几种）——颜色按关系名自动分配：旧的已知名字保底色，其它名字从调色板里按名字稳定取色。
+    const REL_COLOR = { similar: '#3b82f6', series: '#eab308', causal: '#ef4444', inclusion: '#22c55e', systemic: '#a855f7' }
+    // 记忆分类颜色（旧五类）：节点颜色 + 形状一起区分类别；关系连线用上面的关系配色（按关系名自动分配）
+    const TYPE_COLOR = { fact: '#3b82f6', preference: '#ec4899', event: '#f59e0b', agreement: '#22c55e', self: '#a855f7' }
+    const REL_PALETTE = ['#38bdf8', '#fb7185', '#a3e635', '#f472b6', '#facc15', '#2dd4bf', '#fb923c', '#818cf8', '#e879f9', '#4ade80', '#f97316', '#60a5fa', '#c084fc', '#34d399', '#f87171']
+    function relColor(kind) {
+      if (REL_COLOR[kind]) return REL_COLOR[kind]
+      let h = 0
+      const s = String(kind || '')
+      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0
+      return REL_PALETTE[h % REL_PALETTE.length]
+    }
+
+    /** 稳定伪随机（FNV-1a 做种子 + mulberry32）：同一个 id 集合每次得到同样的初始散布，刷新/重绘不乱跳 */
+    function seededRandom(seedStr) {
+      let h = 2166136261
+      for (let i = 0; i < seedStr.length; i++) {
+        h ^= seedStr.charCodeAt(i)
+        h = Math.imul(h, 16777619)
+      }
+      let s = h >>> 0
+      return function () {
+        s = (s + 0x6d2b79f5) | 0
+        let t = Math.imul(s ^ (s >>> 15), 1 | s)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+    }
+
+    /**
+     * 静态布局（v2.6.0 磁铁式 · 自由散布）：
+     *   - 画布最中心是「自己」（不放进 nodes，绘制时画在中心）；
+     *   - 记忆节点用极坐标随机散布（随机角度 + 随机半径，面积均匀）——**圆盘状自由散沙**，
+     *     不按矩形/网格/分类排位；以 id 集合做随机种子，同一批数据每次布局一致；
+     *   - 物理：记忆之间相互排斥；有联想关系的两条记忆被弹簧拉近；每条记忆都被中心的「自己」
+     *     像磁铁一样吸住（回拉力 ∝ 距离，越靠外拉得越紧）；边界是「圆」——离中心太远就沿半径收回，
+     *     而不是夹成矩形；离中心太近则沿半径推出去（给中心圆留位置）。
+     */
+    function layoutGraph(notes, edges, W, H) {
+      const N = notes.length
+      const cx = W / 2
+      const cy = H / 2
+      if (!N) return { nodes: [], links: [], cx, cy }
+      // 磁力云是圆的；下方稍多留一点给节点标签
+      const padX = Math.max(38, Math.min(92, W * 0.09))
+      const padTop = Math.max(34, Math.min(60, H * 0.085))
+      const padBottom = Math.max(44, Math.min(64, H * 0.12))
+      const Rmax = Math.max(70, Math.min(W / 2 - padX, H / 2 - padBottom))
+      const Rmin = 56 // 中心「自己」圆的半径 + 余量
+      const seedStr =
+        W + 'x' + H + '|' +
+        notes.map((n) => n.id).join(',') + '|' +
+        (edges || []).map((e) => e.source + '>' + e.target + ':' + e.kind).join(',')
+      const rand = seededRandom(seedStr)
+      // 1) 极坐标随机散布（圆盘内面积均匀 + 中心留空）
+      const nodes = notes.map((n) => {
+        const ang = rand() * Math.PI * 2
+        const rr = Rmin + Math.sqrt(rand()) * Math.max(1, Rmax - Rmin)
+        return { id: n.id, x: cx + Math.cos(ang) * rr, y: cy + Math.sin(ang) * rr, vx: 0, vy: 0 }
+      })
+      const byId = new Map(nodes.map((n) => [n.id, n]))
+      // 2) 只有「不同记忆之间」才有关系：丢掉自环与指向不存在节点的边
+      const links = (edges || [])
+        .filter((e) => byId.has(e.source) && byId.has(e.target) && e.source !== e.target)
+        .map((e) => ({ s: byId.get(e.source), t: byId.get(e.target), w: e.weight || 1, kind: e.kind }))
+      const k = Math.sqrt((Math.PI * Rmax * Rmax) / N) * 0.72 // 理想间距
+      const ITER = 380
+      for (let iter = 0; iter < ITER; iter++) {
+        for (const a of nodes) {
+          a.vx = 0
+          a.vy = 0
+        }
+        // 记忆点之间相互排斥
+        for (let i = 0; i < N; i++) {
+          for (let j = i + 1; j < N; j++) {
+            const a = nodes[i]
+            const b = nodes[j]
+            let dx = a.x - b.x
+            let dy = a.y - b.y
+            let d2 = dx * dx + dy * dy
+            if (d2 < 1) {
+              dx = 0.4 + (i % 3) * 0.15
+              dy = 0.4
+              d2 = dx * dx + dy * dy
+            }
+            const f = ((k * k) / d2) * 0.05
+            a.vx += dx * f
+            a.vy += dy * f
+            b.vx -= dx * f
+            b.vy -= dy * f
+          }
+        }
+        // 联想关系：有关系的两条记忆被弹簧拉近
+        for (const l of links) {
+          const dx = l.t.x - l.s.x
+          const dy = l.t.y - l.s.y
+          const d = Math.max(1, Math.sqrt(dx * dx + dy * dy))
+          const f = ((d - k * 0.75) / d) * 0.05 * (0.6 + l.w)
+          l.s.vx += dx * f
+          l.s.vy += dy * f
+          l.t.vx -= dx * f
+          l.t.vy -= dy * f
+        }
+        const cool = Math.max(0.1, 1 - iter / ITER)
+        // 3) 磁铁：中心的「自己」吸引每条记忆（磁力 ∝ 1/d²），圆形边界沿半径收放
+        for (const a of nodes) {
+          let dx = cx - a.x
+          let dy = cy - a.y
+          let d = Math.sqrt(dx * dx + dy * dy)
+          if (d < 1) {
+            dx = 0.3
+            dy = 0.3
+            d = Math.sqrt(dx * dx + dy * dy)
+          }
+          // 磁铁：中心「自己」像弹簧一样把每条记忆往怀里拉——越靠外拉得越紧（F ∝ 距离），
+          // 和节点间的斥力平衡后自然形成内密外疏的圆盘状散沙，不会全挤到边界的圆环上
+          const G = 0.04
+          a.vx += dx * G
+          a.vy += dy * G
+          const vmax = 4.2 * cool + 0.3
+          a.vx = Math.max(-vmax, Math.min(vmax, a.vx))
+          a.vy = Math.max(-vmax, Math.min(vmax, a.vy))
+          let ox = a.x - cx + a.vx
+          let oy = a.y - cy + a.vy
+          let od = Math.sqrt(ox * ox + oy * oy)
+          if (od < 0.001) {
+            ox = 1
+            oy = 0
+            od = 1
+          }
+          // 圆形磁力云：不夹 x/y 矩形；沿半径收/放到 [Rmin, Rmax]
+          const nd = Math.max(Rmin, Math.min(Rmax, od))
+          a.x = cx + (ox / od) * nd
+          a.y = cy + (oy / od) * nd
+        }
+      }
+      // 收尾：再整体沿半径轻收 4%，离圆边留一点余量（不破 Rmin）
+      for (const a of nodes) {
+        const ox = a.x - cx
+        const oy = a.y - cy
+        const od = Math.sqrt(ox * ox + oy * oy)
+        if (od < 0.001) continue
+        const nd = Math.max(Rmin, od * 0.96)
+        a.x = cx + (ox / od) * nd
+        a.y = cy + (oy / od) * nd
+      }
+      return { nodes, links, cx, cy }
+    }
+
+    /** 形状 = 旧五类记忆分类（节点统一中性浅灰、不上色；颜色只给连线）：事实● 偏好◆ 事件■ 约定⬢ 自我▲ */
+    function nodeShapePoints(type, x, y, r) {
+      const fmt = (arr) => arr.map((p) => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ')
+      if (type === 'preference') return fmt([[x, y - r * 1.08], [x + r * 1.08, y], [x, y + r * 1.08], [x - r * 1.08, y]])
+      if (type === 'event') {
+        const s = r * 0.86
+        return fmt([[x - s, y - s], [x + s, y - s], [x + s, y + s], [x - s, y + s]])
+      }
+      if (type === 'agreement') {
+        const arr = []
+        for (let i = 0; i < 6; i++) {
+          const a = Math.PI / 6 + (i * Math.PI) / 3
+          arr.push([x + Math.cos(a) * r * 1.05, y + Math.sin(a) * r * 1.05])
+        }
+        return fmt(arr)
+      }
+      if (type === 'self') {
+        const arr = []
+        for (let i = 0; i < 3; i++) {
+          const a = -Math.PI / 2 + (i * 2 * Math.PI) / 3
+          arr.push([x + Math.cos(a) * r * 1.18, y + Math.sin(a) * r * 1.18])
+        }
+        return fmt(arr)
+      }
+      return null // fact → 圆
+    }
+
+    function MemoryGraph(p) {
+      const notes = p.notes || []
+      // 只有「不同记忆之间」才有关系：自环（自己连自己）直接丢掉
+      const edges = (p.edges || []).filter((e) => e.source !== e.target)
+      const labels = p.labels || {}
+      const self = p.self || {}
+      const selfText = String(self.effective || '')
+      const selfName = String(self.name || '')
+      const [sel, setSel] = useState(null)
+      // 中心磁力线（自己 → 每条记忆）的不透明度：可调、记住上次的值（默认 0.3）
+      const [magOpacity, setMagOpacity] = useState(() => {
+        try {
+          const v = Number(window.localStorage.getItem('soul-grow-260-mag-opacity'))
+          return Number.isFinite(v) && v >= 0 && v <= 1 ? v : 0.3
+        } catch (e) {
+          return 0.3
+        }
+      })
+      const changeMagOpacity = (v) => {
+        setMagOpacity(v)
+        try {
+          window.localStorage.setItem('soul-grow-260-mag-opacity', String(v))
+        } catch (e) {}
+      }
+      const W = p.width || 720
+      const H = p.height || 560
+      const zoom = p.zoom || 1
+      const layout = layoutGraph(notes, edges, W, H)
+      const cx = layout.cx !== undefined ? layout.cx : W / 2
+      const cy = layout.cy !== undefined ? layout.cy : H / 2
+      const byId = new Map(notes.map((n) => [n.id, n]))
+      const selSelf = sel === '__self__'
+      const selNote = sel && !selSelf ? byId.get(sel) : null
+      const neighbor = new Set()
+      if (sel && !selSelf) {
+        neighbor.add(sel)
+        for (const e of edges) {
+          if (e.source === sel) neighbor.add(e.target)
+          if (e.target === sel) neighbor.add(e.source)
+        }
+      }
+      if (!notes.length) {
+        return h('div', { style: Object.assign({ marginTop: 8 }, hint) }, '还没有记忆，只有中心的「自己」。')
+      }
+      // 标签防重叠：节点多时默认只标 top5 重点；点中某个节点后只标它和直接邻居；其余靠悬停提示与下方详情
+      const dense = notes.length > 12
+      const topSet = new Set(
+        notes
+          .slice()
+          .sort((a, b) => (b.importance || 0) + (b.relate || 0) * 1.5 - ((a.importance || 0) + (a.relate || 0) * 1.5))
+          .slice(0, 5)
+          .map((n) => n.id),
+      )
+      const selfR = 30
+      const kindCount = {}
+      for (const e of edges) kindCount[e.kind] = (kindCount[e.kind] || 0) + 1
+      const kindList = Object.keys(kindCount).sort((a, b) => kindCount[b] - kindCount[a] || a.localeCompare(b))
+      return h(
+        'div',
+        { style: { marginTop: 8 } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4, fontSize: 12 } },
+          h('span', { style: { color: C.dim } }, '磁力线不透明度'),
+          h('input', {
+            type: 'range',
+            min: 0,
+            max: 1,
+            step: 0.05,
+            value: magOpacity,
+            'aria-label': '磁力线不透明度',
+            onChange: (e) => changeMagOpacity(Number(e.target.value)),
+            style: { width: 140, accentColor: '#94a3b8', cursor: 'pointer' },
+          }),
+          h('span', { style: { color: C.dim, minWidth: 36 } }, Math.round(magOpacity * 100) + '%'),
+          h('span', { style: hint }, '（0 隐藏；只调中心浅灰细线，不影响关系连线）'),
+        ),
+        h(
+          'svg',
+          {
+            viewBox: (W - W / zoom) / 2 + ' ' + (H - H / zoom) / 2 + ' ' + W / zoom + ' ' + H / zoom,
+            style: { width: '100%', maxWidth: p.maxWidth || 760, height: 'auto', display: 'block', background: 'rgba(128,128,128,0.05)', borderRadius: 10, border: '1px solid ' + C.line },
+          },
+          // ① 磁力线：中心「自己」→ 每条记忆（最底层，浅灰细线）
+          layout.nodes.map((n) => {
+            const activeSel = sel && !selSelf
+            const on = !activeSel || sel === n.id || neighbor.has(n.id)
+            return h('line', {
+              key: 'mag-' + n.id,
+              x1: cx,
+              y1: cy,
+              x2: n.x,
+              y2: n.y,
+              stroke: '#cbd5e1',
+              strokeWidth: 1,
+              strokeOpacity: on ? magOpacity : magOpacity * 0.25,
+            })
+          }),
+          // ② 联想关系线：只在不同记忆之间，按关系类型上色
+          layout.links.map((l, i) =>
+            h('line', {
+              key: 'e' + i,
+              x1: l.s.x,
+              y1: l.s.y,
+              x2: l.t.x,
+              y2: l.t.y,
+              stroke: relColor(l.kind),
+              strokeWidth: l.kind === 'similar' ? 1.4 + Math.min(3, l.w * 3) : 1.8,
+              strokeOpacity: sel && !selSelf ? (l.s.id === sel || l.t.id === sel ? 0.95 : 0.1) : 0.72,
+              strokeDasharray: l.kind === 'series' ? '5 4' : null,
+              strokeLinecap: 'round',
+            }),
+          ),
+          // ③ 记忆点：统一中性浅灰、不上色；形状区分旧五类分类（事实● 偏好◆ 事件■ 约定⬢ 自我▲）
+          layout.nodes.map((n) => {
+            const note = byId.get(n.id)
+            const r = 5 + Math.min(10, note.importance || 0) * 0.62 + Math.min(6, note.relate || 0) * 0.62
+            const full = String((note && (note.summary || note.text)) || '')
+            const dimmed = sel && !selSelf && !neighbor.has(n.id)
+            const typeLabel = TYPE_LABEL[note.type] || note.type
+            const pts = nodeShapePoints(note.type, n.x, n.y, r)
+            const nodeFill = TYPE_COLOR[note.type] || '#cbd5e1'
+            const shapeProps = pts ? { points: pts, fill: nodeFill } : { cx: n.x, cy: n.y, r: r, fill: nodeFill }
+            return h(
+              'g',
+              { key: 'n' + n.id, style: { cursor: 'pointer' }, onClick: () => setSel(sel === n.id ? null : n.id) },
+              h('title', null, '[' + typeLabel + '] ' + full),
+              h(pts ? 'polygon' : 'circle', Object.assign({}, shapeProps, {
+                stroke: sel === n.id ? C.text : 'rgba(255,255,255,0.75)',
+                strokeWidth: sel === n.id ? 2.2 : 1,
+                strokeLinejoin: 'round',
+                opacity: dimmed ? 0.2 : 0.95,
+              })),
+            )
+          }),
+          // ④ 最中心：自己（人格信息）——像磁铁一样向外连接所有记忆点
+          h(
+            'g',
+            { style: { cursor: 'pointer' }, onClick: () => setSel(selSelf ? null : '__self__') },
+            h('title', null, '自己：' + (selfName || '') + '\n' + selfText.slice(0, 300)),
+            h('circle', { cx: cx, cy: cy, r: selfR + 9, fill: 'none', stroke: 'rgba(203,213,225,0.35)', strokeWidth: 1, strokeDasharray: '3 4' }),
+            h('circle', { cx: cx, cy: cy, r: selfR, fill: '#0f172a', stroke: '#e2e8f0', strokeWidth: 2.2 }),
+            h('text', { x: cx, y: cy - 1, textAnchor: 'middle', fontSize: 15, fontWeight: 700, fill: '#f8fafc', pointerEvents: 'none' }, '自己'),
+            h('text', { x: cx, y: cy + 15, textAnchor: 'middle', fontSize: 9, fill: '#94a3b8', pointerEvents: 'none' }, selfName ? selfName.slice(0, 6) : '人格'),
+          ),
+          // ⑤ 文字标签单独一层、画在所有圆点之上；并从节点「向远离中心的一侧」横向伸出——
+          //    既不会被别的节点圆 / 中心「自己」盖住开头字，也不会压到中心的自己
+          layout.nodes.map((n) => {
+            const note = byId.get(n.id)
+            const showLabel = !dense || (sel && !selSelf ? neighbor.has(n.id) : !sel && topSet.has(n.id))
+            if (!showLabel) return null
+            const r = 5 + Math.min(10, note.importance || 0) * 0.62 + Math.min(6, note.relate || 0) * 0.62
+            const full = String((note && (note.summary || note.text)) || '')
+            const label = full.length > 8 ? full.slice(0, 8) + '…' : full
+            const dimmed = sel && !selSelf && !neighbor.has(n.id)
+            const right = n.x >= cx
+            return h(
+              'text',
+              {
+                key: 'l' + n.id,
+                x: right ? n.x + r + 5 : n.x - r - 5,
+                y: n.y + 4,
+                textAnchor: right ? 'start' : 'end',
+                fontSize: 11,
+                fill: C.text,
+                stroke: 'rgba(0,0,0,0.75)',
+                strokeWidth: 3,
+                paintOrder: 'stroke',
+                pointerEvents: 'none',
+                opacity: dimmed ? 0.35 : 1,
+              },
+              label,
+            )
+          }),
+        ),
+        h(
+          'div',
+          { style: Object.assign({ marginTop: 6 }, hint) },
+          '中心圆 = 自己（' + (selfName || '人格') + '）；外围自由散布的点 = 记忆（' + notes.length + ' 个）——颜色 + 形状一起区分旧五类分类：事实 ● 蓝 / 偏好 ◆ 粉 / 事件 ■ 橙 / 约定 ⬢ 绿 / 自我 ▲ 紫；点越大越重要 / 关联越多。',
+        ),
+        h(
+          'div',
+          { style: Object.assign({ marginTop: 2 }, hint) },
+          '连线 = 联想关系（由 Agent 自己判断、自己起名，只在不同记忆之间；颜色按关系种类自动分配）：',
+          kindList.length
+            ? kindList.map((k) =>
+                h(
+                  'span',
+                  { key: k },
+                  h('span', { style: { display: 'inline-block', width: 9, height: 9, borderRadius: 5, background: relColor(k), marginRight: 4, marginLeft: 4, verticalAlign: 'middle' } }),
+                  (labels[k] || k) + ' × ' + kindCount[k] + '　',
+                ),
+              )
+            : h('span', null, '暂无——写记忆时用 soul_note 的 relates，或调 soul_relate 给已有记忆连线'),
+        ),
+        h('div', { style: Object.assign({ marginTop: 2 }, hint) }, '中心向外的浅灰细线 = 磁力线（自己 → 每条记忆）。'),
+        dense
+          ? h('div', { style: Object.assign({ marginTop: 2 }, hint) }, '节点较多（' + notes.length + ' 个）：只标出重点和点选关系的文字，其余悬停节点看完整内容。')
+          : null,
+        selSelf
+          ? h(
+              'div',
+              { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, border: '1px solid ' + C.line, fontSize: 12, lineHeight: 1.6 } },
+              h('div', { style: { fontFamily: 'monospace', fontSize: 11, color: C.dim } }, '自己 · ' + (selfName || '')),
+              h('div', null, selfText || '（还没有人格文本）'),
+            )
+          : selNote
+            ? h(
+                'div',
+                { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, border: '1px solid ' + C.line, fontSize: 12, lineHeight: 1.6 } },
+                h('div', { style: { fontFamily: 'monospace', fontSize: 11, color: C.dim } }, selNote.id + ' · ' + (TYPE_LABEL[selNote.type] || selNote.type)),
+                h('div', null, String(selNote.summary || selNote.text || '')),
+                h('div', { style: hint }, '重要度 ' + selNote.importance + '/10 · 程度 ' + selNote.score + ' · 提及 ' + (selNote.refer || 0) + ' 次 · 关联 ' + (selNote.relate || 0) + ' 条'),
+              )
+            : h('div', { style: Object.assign({ marginTop: 6 }, hint) }, '点记忆点看它的重要度、程度、提及次数和关联数；点中心「自己」看人格文本。'),
+      )
+    }
+
+    // 右侧栏「记忆网络」tab 正文：整列展示记忆网络（按当前会话对应的灵魂取数据）
+    function MemoryNetworkTab(props) {
+      const sid = props && props.sessionId ? String(props.sessionId) : ''
+      const [data, setData] = useState(null)
+      const [err, setErr] = useState('')
+      const [zoom, setZoom] = useState(1)
+      const load = () => {
+        fetch('/soul-grow/api/graph' + (sid ? '?sessionId=' + encodeURIComponent(sid) : ''), { credentials: 'same-origin' })
+          .then((r) => r.json())
+          .then((j) => {
+            if (j && j.ok) {
+              setData(j)
+              setErr('')
+            } else setErr('读取记忆网络失败')
+          })
+          .catch(() => setErr('读取记忆网络失败'))
+      }
+      useEffect(() => {
+        load()
+      }, [sid])
+      useEffect(() => {
+        const t = setInterval(() => {
+          try {
+            if (document.hidden) return
+          } catch {}
+          load()
+        }, 6000)
+        return () => clearInterval(t)
+      }, [sid])
+
+      const doRelate = (body) =>
+        fetch('/soul-grow/api/action', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(Object.assign({ sessionId: sid || undefined }, body)),
+        })
+          .then((r) => r.json())
+          .then((j) => {
+            if (j && j.ok) load()
+            return j
+          })
+
+      if (err && !data) return h('div', { style: { padding: '14px 16px', color: C.err, fontSize: 13 } }, err + '（点刷新重试）')
+      if (!data) return h('div', { style: { padding: '14px 16px', color: C.dim, fontSize: 13 } }, '读取记忆网络…')
+      const notes = data.notes || []
+      const edges = data.edges || []
+      const labels = data.labels || {}
+      const countBy = {}
+      for (const e of edges) countBy[e.kind] = (countBy[e.kind] || 0) + 1
+      const kindList = Object.keys(countBy).sort((a, b) => countBy[b] - countBy[a] || a.localeCompare(b))
+      const btn = { padding: '4px 10px', borderRadius: 7, border: '1px solid ' + C.line, background: 'transparent', color: C.text, cursor: 'pointer', fontSize: 12 }
+      return h(
+        'div',
+        { style: { padding: '12px 14px 20px', color: C.text, fontSize: 13, lineHeight: 1.6, height: '100%', boxSizing: 'border-box', overflow: 'auto' } },
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 } },
+          h('span', { style: { fontWeight: 600, fontSize: 14 } }, '记忆网络'),
+          h('span', { style: { color: C.dim, fontSize: 12 } }, (data.soulName ? data.soulName + ' · ' : '') + notes.length + ' 条记忆 · ' + edges.length + ' 条连线'),
+          h('button', { type: 'button', style: btn, onClick: load }, '刷新'),
+          h('button', { type: 'button', style: btn, onClick: () => setZoom((z) => Math.min(2.4, Math.round(z * 1.25 * 100) / 100)) }, '放大'),
+          h('button', { type: 'button', style: btn, onClick: () => setZoom((z) => Math.max(0.6, Math.round(z * 0.8 * 100) / 100)) }, '缩小'),
+          h('button', { type: 'button', style: btn, onClick: () => setZoom(1) }, '还原'),
+        ),
+        h('div', { style: hint }, '点节点查看详情并高亮它的关系；点中心「自己」看人格文本。记忆点自由散布，颜色 + 形状区分旧五类分类：事实 ● 蓝 / 偏好 ◆ 粉 / 事件 ■ 橙 / 约定 ⬢ 绿 / 自我 ▲ 紫；被中心的磁力线牵住、再按关系连线（连线颜色按关系种类自动分配）。'),
+        h(
+          'div',
+          { style: Object.assign({ marginTop: 4 }, hint) },
+          kindList.length
+            ? kindList.map((k) =>
+                h(
+                  'span',
+                  { key: k, style: { whiteSpace: 'nowrap', marginRight: 10 } },
+                  h('span', { style: { display: 'inline-block', width: 10, height: 10, borderRadius: 5, background: relColor(k), marginRight: 4, verticalAlign: 'middle' } }),
+                  (labels[k] || k) + ' × ' + (countBy[k] || 0),
+                ),
+              )
+            : '关系：暂无 —— 让 Agent 用 soul_note 的 relates 或 soul_relate 自己连线（关系名它自己起，不限种类）',
+        ),
+        h(RelateEditor, {
+          notes: notes,
+          edges: edges,
+          labels: labels,
+          listId: 'soul-grow-260-rel-kinds-tab',
+          onAdd: (from, to, kind) => doRelate({ action: 'relate.add', from, to, kind }),
+          onRemove: (from, to, kind) => doRelate({ action: 'relate.remove', from, to, kind }),
+        }),
+        notes.length
+          ? h(MemoryGraph, { notes: notes, edges: edges, labels: labels, width: 720, height: 600, zoom: zoom, maxWidth: 1100, self: data.persona || { name: data.soulName || '', effective: '' } })
+          : h('div', { style: Object.assign({ marginTop: 20 }, hint) }, '这个会话还没有记忆，网络图是空的。'),
+        h('div', { style: Object.assign({ marginTop: 10 }, hint) }, '数据来自当前会话对应的灵魂（记忆库）；每条记忆 = 一个 .md 文件。'),
+      )
+    }
+
+    // 用户主动连线 / 解除：设置页与右侧栏面板共用（关系名自己起，任意文字；只连当前库里的不同记忆）
+    const RELATE_ERR = {
+      'empty-kind': '关系名不能为空，自己起一个',
+      same: '不能连自己（起点和终点是同一条记忆）',
+      'bad-from': '请选择起点记忆（记忆可能已被删除）',
+      'bad-to': '请选择目标记忆（记忆可能已被删除）',
+      'too-many': '这条记忆的关系太多了（上限 30 条）',
+      'not-found': '找不到这条关系（可能已经解除了）',
+    }
+
+    function RelateEditor(p) {
+      const notes = p.notes || []
+      const edges = p.edges || []
+      const labels = p.labels || {}
+      const [from, setFrom] = useState('')
+      const [to, setTo] = useState('')
+      const [kind, setKind] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [msg, setMsg] = useState('')
+      const idsKey = notes.map((n) => n.id).join(',')
+      useEffect(() => {
+        if (from && !notes.some((n) => n.id === from)) setFrom('')
+        if (to && !notes.some((n) => n.id === to)) setTo('')
+      }, [idsKey, from, to])
+      if (notes.length < 2) return h('div', { style: Object.assign({ marginTop: 6 }, hint) }, '至少要有 2 条记忆才能手动连线。')
+      const shortOf = (id) => {
+        const n = notes.find((x) => x.id === id)
+        return n ? String(n.summary || n.text || n.id).slice(0, 12) : id
+      }
+      const known = []
+      for (const e of edges) if (e.kind && !known.includes(e.kind)) known.push(e.kind)
+      for (const k of ['因果', '包含', '导致', '喜欢', '启发', '矛盾']) if (!known.includes(k)) known.push(k)
+      const listId = p.listId || 'soul-grow-260-rel-kinds'
+      const optOf = (n) => n.id.slice(-6) + ' · ' + String(n.summary || n.text || '').slice(0, 16)
+      const submit = () => {
+        const k = kind.trim()
+        if (!from) return setMsg('请先选起点记忆')
+        if (!to) return setMsg('请先选目标记忆')
+        if (from === to) return setMsg('不能连自己，换一条目标记忆')
+        if (!k) return setMsg('关系名不能为空，自己起一个（如 喜欢 / 导致 / 启发…）')
+        setBusy(true)
+        setMsg('')
+        Promise.resolve()
+          .then(() => p.onAdd(from, to, k))
+          .then((r) => {
+            const rr = r && r.relateResult ? r.relateResult : r
+            if (rr && rr.ok === false) setMsg('没连上：' + (RELATE_ERR[rr.reason] || rr.reason || '未知原因'))
+            else {
+              setMsg('已连线：' + shortOf(from) + ' —[' + k + ']→ ' + shortOf(to))
+              setKind('')
+            }
+          })
+          .catch((e) => setMsg('没连上：' + (e && e.message ? e.message : e)))
+          .finally(() => setBusy(false))
+      }
+      const remove = (e) => {
+        setBusy(true)
+        setMsg('')
+        Promise.resolve()
+          .then(() => p.onRemove(e.source, e.target, e.kind))
+          .then((r) => {
+            const rr = r && r.relateResult ? r.relateResult : r
+            if (rr && rr.ok === false) setMsg('没取消：' + (RELATE_ERR[rr.reason] || rr.reason || '未知原因'))
+            else setMsg('已解除关系：' + (labels[e.kind] || e.kind))
+          })
+          .catch((e2) => setMsg('没取消：' + (e2 && e2.message ? e2.message : e2)))
+          .finally(() => setBusy(false))
+      }
+      const selStyle = Object.assign({}, input, { maxWidth: 210, minWidth: 150 })
+      return h(
+        'div',
+        { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, border: '1px solid ' + C.line } },
+        h('div', { style: { fontWeight: 600, fontSize: 12, marginBottom: 4 } }, '手动连线 / 解除（你自己来）'),
+        h(
+          Grid,
+          null,
+          h(
+            'select',
+            { value: from, onChange: (e) => setFrom(e.target.value), style: selStyle, title: '起点记忆' },
+            h('option', { value: '' }, '起点记忆…'),
+            notes.map((n) => h('option', { key: 'f' + n.id, value: n.id }, optOf(n))),
+          ),
+          h('span', { style: { color: C.dim } }, '—['),
+          h('input', {
+            value: kind,
+            onChange: (e) => setKind(e.target.value),
+            placeholder: '关系名（自己起，如 喜欢/导致/启发）',
+            list: listId,
+            style: Object.assign({}, input, { minWidth: 150, flex: 1 }),
+          }),
+          h('datalist', { id: listId }, known.map((k) => h('option', { key: k, value: k }))),
+          h('span', { style: { color: C.dim } }, ']→'),
+          h(
+            'select',
+            { value: to, onChange: (e) => setTo(e.target.value), style: selStyle, title: '目标记忆' },
+            h('option', { value: '' }, '目标记忆…'),
+            notes.map((n) => h('option', { key: 't' + n.id, value: n.id }, optOf(n))),
+          ),
+          h(Btn, { primary: true, disabled: busy, onClick: submit }, '连线'),
+        ),
+        msg ? h('div', { style: Object.assign({ marginTop: 4 }, hint) }, msg) : null,
+        edges.length
+          ? h(
+              'div',
+              { style: { marginTop: 6 } },
+              edges.map((e, i) =>
+                h(
+                  Grid,
+                  { key: 'r' + i, style: { marginTop: 2 } },
+                  h(
+                    'span',
+                    { style: { fontSize: 12, flex: 1, minWidth: 180, wordBreak: 'break-all' } },
+                    h('span', { style: { display: 'inline-block', width: 9, height: 9, borderRadius: 5, background: relColor(e.kind), marginRight: 4, verticalAlign: 'middle' } }),
+                    shortOf(e.source) + ' —[' + (labels[e.kind] || e.kind) + ']→ ' + shortOf(e.target),
+                  ),
+                  h(Btn, { disabled: busy, onClick: () => remove(e) }, '解除'),
+                ),
+              ),
+            )
+          : h('div', { style: Object.assign({ marginTop: 4 }, hint) }, '还没有关系线——选两条记忆、起个关系名，点「连线」。'),
+      )
+    }
+
     function SoulGrow(props) {
       const [d, setD] = useState(null)
       const [busy, setBusy] = useState(false)
@@ -113,10 +732,11 @@ window.__ModuleLoader__.load({
       const [scope, setScope] = useState('global')
       const [picked, setPicked] = useState([])
       const [eager, setEager] = useState('high')
-      const [rule, setRule] = useState({ minImportance: 2, types: ['fact', 'preference', 'event', 'agreement', 'self'], maxPerTurn: 2 })
+      const [rule, setRule] = useState({ minImportance: 4, types: ['fact', 'preference', 'event', 'agreement', 'self'], maxPerTurn: 2 })
       const [bias, setBias] = useState(null)
-      const [limits, setLimits] = useState({ maxNotes: 40, injectCount: 7, injectChars: 900, retentionK: 1 })
-      const [newNote, setNewNote] = useState({ note: '', type: 'preference', importance: 3 })
+      const [limits, setLimits] = useState({ maxNotes: 40, injectCount: 7, injectChars: 900 })
+      const [curve, setCurve] = useState({ n: 1, m: 1, p: 1, q: 1, base: 0.5 })
+      const [newNote, setNewNote] = useState({ note: '', type: 'preference', importance: 6 })
       const [edit, setEdit] = useState(null)
       const [openId, setOpenId] = useState(null)
       const [extDir, setExtDir] = useState('')
@@ -130,6 +750,7 @@ window.__ModuleLoader__.load({
       const [hideArchived, setHideArchived] = useState(true)
       const [searchQ, setSearchQ] = useState('')
       const [showNotes, setShowNotes] = useState(false)
+      const [showGraph, setShowGraph] = useState(false)
       const [rank, setRank] = useState(null)
       const [searchHits, setSearchHits] = useState(null)
       const [libBusy, setLibBusy] = useState(false)
@@ -156,7 +777,8 @@ window.__ModuleLoader__.load({
         setEager((nx.memory && nx.memory.eagerness) || 'high')
         if (nx.memory && nx.memory.highRule) setRule(nx.memory.highRule)
         setBias((nx.memory && nx.memory.bias) || null)
-        setLimits(nx.limits || { maxNotes: 40, injectCount: 7, injectChars: 900, retentionK: 1 })
+        setLimits(nx.limits || { maxNotes: 40, injectCount: 7, injectChars: 900 })
+        setCurve(Object.assign({ n: 1, m: 1, p: 1, q: 1, base: 0.5 }, (nx.memory && nx.memory.curve) || {}))
         setExtDir((nx.storage && nx.storage.externalDir) || '')
         return nx
       }
@@ -249,11 +871,6 @@ window.__ModuleLoader__.load({
       const soulOf = (sid) => souls.find((s) => (s.sessions || []).includes(sid)) || null
       const activeSoul = souls.find((s) => s.id === d.activeSoulId) || souls[0]
       const activeFolder = activeSoul ? folders.find((f) => f.id === activeSoul.folderId) : null
-      const groupMates = activeFolder ? souls.filter((s) => s.folderId === activeFolder.id) : []
-      const groups = folders
-        .map((f) => ({ folder: f, members: souls.filter((s) => s.folderId === f.id && (s.sessions || []).length) }))
-        .filter((g) => g.members.length > 1)
-      const groupedSoulIds = new Set(groups.flatMap((g) => g.members.map((m) => m.id)))
 
       // 第一页按「会话标题」显示对象，第二页顶部和记忆库名都跟着它，三处叫法保持一致
       const titleOfSoul = (soul) => {
@@ -281,27 +898,20 @@ window.__ModuleLoader__.load({
 
       const confirmPick = () => {
         if (!pickedSessions.length) return
-        setMsg('')
-        const titles = pickedSessions.map((id) => {
-          const s = sessions.find((x) => x.id === id)
-          return s ? s.title : ''
-        })
-        if (pickedSessions.length === 1) {
-          run({ action: 'soul.ensure', sessionId: pickedSessions[0], sessionTitle: titles[0] }).then(() => {
-            setPickedSessions([])
-            setPage('detail')
-          })
-        } else {
-          run({ action: 'soul.group', sessionIds: pickedSessions, sessionTitles: titles }).then(() => {
-            setPickedSessions([])
-            setPage('detail')
-          })
+        if (pickedSessions.length > 1) {
+          setMsg('一次只能进一个会话；请只勾选一个')
+          return
         }
+        setMsg('')
+        const s = sessions.find((x) => x.id === pickedSessions[0])
+        run({ action: 'soul.ensure', sessionId: pickedSessions[0], sessionTitle: s ? s.title : '' }).then(() => {
+          setPickedSessions([])
+          setPage('detail')
+        })
       }
 
       const sessionRow = (s) => {
         const soul = soulOf(s.id)
-        const inGroup = soul && groupedSoulIds.has(soul.id)
         return h(Grid, { key: s.id, style: { marginBottom: 6 } },
           h('input', {
             type: 'checkbox',
@@ -312,14 +922,13 @@ window.__ModuleLoader__.load({
           h(Btn, { primary: !!(soul && soul.id === d.activeSoulId), onClick: () => openSession(s.id) },
             s.title + (soul && soul.id === d.activeSoulId ? '（当前）' : '')),
           h('span', { style: hint }, (soul ? soul.notes : 0) + ' 条记忆'),
-          inGroup ? h('span', { style: Object.assign({}, hint, { color: C.warn }) }, '组内共享') : null,
         )
       }
 
       const pageList = h(
         'div',
         null,
-        h(Sec, { title: '选择设置项', hint: '每个会话就是一个智能体；选 1 个进设置，选 2 个以上点「确定」自动成组（组内共用记忆）。' },
+        h(Sec, { title: '选择设置项', hint: '每个会话就是一个智能体；勾一个会话（或直接点会话名）进入设置，只影响它自己。' },
           h('div', { style: { fontWeight: 600, fontSize: 13, marginBottom: 6 } }, '智能体（会话）'),
           souls.filter((s) => !(s.sessions || []).length && s.notes > 0).map((s) =>
             h(Grid, { key: 'u-' + s.id, style: { marginBottom: 6 } },
@@ -353,82 +962,14 @@ window.__ModuleLoader__.load({
                   '已归档会话（' + archivedList.length + '）'),
                 archivedList.map(sessionRow)),
           h(Grid, { style: { marginTop: 8 } },
-            h(Btn, { primary: true, disabled: busy || pickedSessions.length === 0, onClick: confirmPick }, '确定'),
+            h(Btn, { primary: true, disabled: busy || pickedSessions.length !== 1, onClick: confirmPick }, '进入设置'),
             h('span', { style: hint },
               pickedSessions.length === 0
-                ? '选 1 个 = 单会话；选 2 个以上 = 自动成组'
+                ? '勾一个会话，或直接点会话名进入'
                 : pickedSessions.length === 1
-                  ? '将进入这个会话的设置'
-                  : '将把这 ' + pickedSessions.length + ' 个会话组成一个组'),
+                  ? '将进入这个会话的设置（只影响这一个会话）'
+                  : '一次只能进一个会话'),
           ),
-
-          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '智能体组'),
-          groups.length === 0
-            ? h('div', { style: Object.assign({ marginBottom: 6 }, hint) }, '还没有组。勾 2 个以上会话点「确定」就能成组。')
-            : groups.map((g) => {
-                const members = g.members.map((m) => {
-                  const sid = (m.sessions || [])[0]
-                  const s = sessions.find((x) => x.id === sid)
-                  return { soul: m, sid: sid, name: s ? s.title : m.name }
-                })
-                return h('div', { key: g.folder.id, style: { marginBottom: 10 } },
-                  h(Grid, null,
-                    h(Btn, { onClick: () => openSession(members[0].sid) }, g.folder.name),
-                    h('span', { style: hint }, g.members.length + ' 个会话 · ' + g.folder.notes + ' 条共享记忆'),
-                    h(Btn, {
-                      disabled: busy,
-                      onClick: () => {
-                        setRenamingFolder(g.folder.id)
-                        setRenameName(g.folder.name)
-                        setConfirmDisband('')
-                      },
-                    }, '改名'),
-                    confirmDisband === g.folder.id
-                      ? h(Btn, {
-                          disabled: busy,
-                          onClick: () => {
-                            run({ action: 'group.dissolve', folderId: g.folder.id }).then(() => {
-                              setConfirmDisband('')
-                              setRenamingFolder('')
-                            })
-                          },
-                        }, '确认解散')
-                      : h(Btn, {
-                          disabled: busy,
-                          onClick: () => {
-                            setConfirmDisband(g.folder.id)
-                            setRenamingFolder('')
-                          },
-                        }, '解散'),
-                  ),
-                  renamingFolder === g.folder.id
-                    ? h(Grid, { style: { marginTop: 6 } },
-                        h('input', {
-                          value: renameName,
-                          onChange: (e) => setRenameName(e.target.value),
-                          style: Object.assign({}, input, { minWidth: 160 }),
-                        }),
-                        h(Btn, {
-                          primary: true,
-                          disabled: busy || !renameName.trim(),
-                          onClick: () =>
-                            run({ action: 'folder.rename', id: g.folder.id, name: renameName.trim() }).then(() =>
-                              setRenamingFolder(''),
-                            ),
-                        }, '保存'),
-                        h(Btn, { onClick: () => setRenamingFolder('') }, '取消'),
-                      )
-                    : null,
-                  h('div', { style: { marginTop: 6 } },
-                    members.map((m) =>
-                      h(Grid, { key: m.sid, style: { marginBottom: 4 } },
-                        h('span', { style: hint }, '· ' + m.name),
-                        h(Btn, { disabled: busy, onClick: () => run({ action: 'soul.ungroup', sessionId: m.sid }) }, '移出'),
-                      ),
-                    ),
-                  ),
-                )
-              }),
         ),
       )
 
@@ -439,11 +980,6 @@ window.__ModuleLoader__.load({
         h(Grid, { style: { marginBottom: 12 } },
           h(Btn, { onClick: () => { setPage('list'); setMsg('') } }, '← 返回'),
           h('span', { style: hint }, activeSoul ? titleOfSoul(activeSoul) : ''),
-          groupMates.length > 1
-            ? h('select', { value: d.activeSoulId, onChange: (e) => run({ action: 'soul.select', id: e.target.value }), style: input },
-                groupMates.map((s) => h('option', { key: s.id, value: s.id }, titleOfSoul(s))))
-            : null,
-          groupMates.length > 1 ? h('span', { style: hint }, '组内共享记忆') : null,
           h(Btn, {
             primary: !!(activeSoul && activeSoul.enabled === false),
             disabled: busy || !activeSoul,
@@ -481,15 +1017,12 @@ window.__ModuleLoader__.load({
             h('div', { style: { marginTop: 8, lineHeight: 1.7 } },
 
               h('div', { style: { fontWeight: 600, marginTop: 6 } }, '第一页 · 选择设置项'),
-              h('div', null, '· 选 1 个会话 = 只改这个会话的灵魂；选 2 个以上 = 自动成组，组内共用一个记忆文件夹。'),
+              h('div', null, '· 勾一个会话（或直接点会话名）进入设置；每个会话只改它自己的灵魂与记忆库。'),
               h('div', null, '· 「隐藏已归档会话」默认开启；取消勾选能看到已归档的，归档会话仍可进设置。'),
-              h('div', null, '· 组操作：「改名」只改显示名；「移出」把某个成员拆出去并复制一份记忆（会重新发号）；'),
-              h('div', { color: '#d9534f' }, '  ⚠ 「解散」= 只留第一个成员保留共享记忆，其余成员各拿一个空文件夹，记忆不会跟着走。'),
               h('div', null, '· 「绑到勾选的会话」只对"有记忆但没绑会话"的灵魂有效，绑完不会新建灵魂。'),
 
               h('div', { style: { fontWeight: 600, marginTop: 10 } }, '第二页 · 顶部'),
               h('div', null, '· 「停用 / 启用」：停用后本会话不再注入人格与记忆（模型看不到），但数据一条不删；随时可启用。'),
-              h('div', null, '· 组内有多成员时会多一个下拉框，切换当前编辑哪一个灵魂。'),
 
               h('div', { style: { fontWeight: 600, marginTop: 10 } }, '基础记忆'),
               h('div', null, '· 「基础引导」：人格的种子，写一两句就够，太长的规则应放「基础准则」。留空则用内置默认。'),
@@ -509,10 +1042,10 @@ window.__ModuleLoader__.load({
               h('div', { color: '#d9534f' }, '  ⚠ 「类型」全不勾 = 一条都不主动记，容易误以为插件坏了。'),
               h('div', null, '· 「记忆偏向」0–3：0 = 该类不主动记、也不参与召回；3 = 最优先。改它会改变注入排序。'),
 
-              h('div', { style: { fontWeight: 600, marginTop: 10 } }, '容量（条数上限 / 注入条数 / 字符预算 / 衰减调节）'),
+              h('div', { style: { fontWeight: 600, marginTop: 10 } }, '容量与遗忘曲线（条数上限 / 注入条数 / 字符预算 / n·m·p·q·base）'),
               h('div', null, '· 条数上限：记忆最多存多少条，超了会淘汰分数最低的（约定/自我不参与淘汰）。'),
               h('div', null, '· 注入条数 + 字符预算：每轮最多塞几条、多少字进提示词——调小省 token，调大记得更全。'),
-              h('div', null, '· 衰减调节：越大忘得越慢（0.5–3）。默认 1。'),
+              h('div', null, '· 遗忘曲线：程度 =（重要度/10 × n）×（base + 提及/10 × m + 关联/10 × p）× 衰减（q 越大忘得越慢，0.05–1 的 q；n/m/p 0–1；base 是新记忆的保底分 0–2）。改完点「保存遗忘曲线」，下一轮生效。'),
               h('div', { color: '#d9534f' }, '  ⚠ 条数上限调小会立刻淘汰旧记忆，且不可撤销；调前先导出人格包。'),
 
               h('div', { style: { fontWeight: 600, marginTop: 10 } }, '记忆库'),
@@ -530,7 +1063,7 @@ window.__ModuleLoader__.load({
               h('div', null, '· 「配置镜像」：填一个目录（U 盘/另一块盘/网盘同步夹），每次保存把 state.json 镜像一份；只含配置，不含记忆。'),
               h('div', { color: '#d9534f' }, '  ⚠ 多台机器同时改同一份镜像会互相覆盖（最后写入者胜），别两边开着改。'),
               h('div', null, '· 「整机备份」：选个目录点「开始备份」，把 state.json + 整个 memory 复制成「soul-grow-备份-时间戳」文件夹，配置和记忆一起留底。'),
-              h('div', { color: '#d9534f' }, '  ⚠ 「记忆库迁移」是换位置不是备份；旧目录改名保留，新位置在用。'),
+              h('div', { color: '#d9534f' }, '  ⚠ 「记忆库迁移」是换位置不是备份；只搬当前会话这一个库，其他库不动；旧目录改名保留。'),
               h('div', null, '· 「浏览…」调起系统文件夹选择框，选完要再点对应的保存/开始按钮才生效。'),
               h('div', null, '· 「导出人格包」= 人格 + 记忆打包成 .dshpersona，换机器/备份用；「导入」会整体替换当前状态。'),
               h('div', null, '· 每个库里的 personal/<智能体 id>/ 是人格卡：persona.md 给人看，persona.json 可以「导入」——只替换人格，不动记忆。'),
@@ -649,7 +1182,7 @@ window.__ModuleLoader__.load({
                 h('div', { style: Object.assign({ marginBottom: 6 }, hint) }, 'high 的条件（只有 max / low 没有参数）'),
                 h(Grid, { style: { marginBottom: 6 } },
                   h('span', { style: { fontSize: 12 } }, '重要度 ≥'),
-                  h('input', { type: 'number', min: 1, max: 5, value: rule.minImportance,
+                  h('input', { type: 'number', min: 1, max: 10, value: rule.minImportance,
                     onChange: (e) => setRule(Object.assign({}, rule, { minImportance: Number(e.target.value) })),
                     style: Object.assign({}, input, { width: 56 }) }),
                   h('span', { style: { fontSize: 12 } }, '每轮最多'),
@@ -715,12 +1248,27 @@ window.__ModuleLoader__.load({
               row('字符预算', '注入内容的总字数上限（100–4000）',
                 h('input', { type: 'number', min: 100, max: 4000, step: 50, value: limits.injectChars, style: Object.assign({}, input, { width: 100 }),
                   onChange: (e) => setLimits(Object.assign({}, limits, { injectChars: Number(e.target.value) })) })),
-              row('衰减调节', '越大忘得越慢（0.5–3）',
-                h('input', { type: 'number', min: 0.5, max: 3, step: 0.1, value: limits.retentionK ?? 1, style: Object.assign({}, input, { width: 90 }),
-                  onChange: (e) => setLimits(Object.assign({}, limits, { retentionK: Number(e.target.value) })) })),
+              row('重要 n', '重要度系数（0~1）',
+                h('input', { type: 'number', min: 0, max: 1, step: 0.05, value: curve.n ?? 1, style: Object.assign({}, input, { width: 90 }),
+                  onChange: (e) => setCurve(Object.assign({}, curve, { n: Number(e.target.value) })) })),
+              row('提及 m', '被提及次数系数（0~1）',
+                h('input', { type: 'number', min: 0, max: 1, step: 0.05, value: curve.m ?? 1, style: Object.assign({}, input, { width: 90 }),
+                  onChange: (e) => setCurve(Object.assign({}, curve, { m: Number(e.target.value) })) })),
+              row('关联 p', '关联数系数（0~1）',
+                h('input', { type: 'number', min: 0, max: 1, step: 0.05, value: curve.p ?? 1, style: Object.assign({}, input, { width: 90 }),
+                  onChange: (e) => setCurve(Object.assign({}, curve, { p: Number(e.target.value) })) })),
+              row('时间 q', '越大忘得越慢（0.05~1）',
+                h('input', { type: 'number', min: 0.05, max: 1, step: 0.05, value: curve.q ?? 1, style: Object.assign({}, input, { width: 90 }),
+                  onChange: (e) => setCurve(Object.assign({}, curve, { q: Number(e.target.value) })) })),
+              row('保底 base', '新记忆保底分（0~2）',
+                h('input', { type: 'number', min: 0, max: 2, step: 0.05, value: curve.base ?? 0.5, style: Object.assign({}, input, { width: 90 }),
+                  onChange: (e) => setCurve(Object.assign({}, curve, { base: Number(e.target.value) })) })),
             )
           })(),
-          h(Btn, { primary: true, disabled: busy, onClick: () => run({ action: 'limits', limits }) }, '保存容量'),
+          h(Grid, null,
+            h(Btn, { primary: true, disabled: busy, onClick: () => run({ action: 'limits', limits }) }, '保存容量'),
+            h(Btn, { disabled: busy, onClick: () => run({ action: 'curve', curve }) }, '保存遗忘曲线'),
+          ),
         ),
 
         // ---- 4.5 记忆库（文件模式 + 搜索） ----
@@ -778,7 +1326,7 @@ window.__ModuleLoader__.load({
               style: input,
             }, TYPES.map(([v, label]) => h('option', { key: v, value: v }, label))),
             h('input', {
-              type: 'number', min: 1, max: 5, value: newNote.importance,
+              type: 'number', min: 1, max: 10, value: newNote.importance,
               onChange: (e) => setNewNote(Object.assign({}, newNote, { importance: Number(e.target.value) })),
               style: Object.assign({}, input, { width: 56 }),
             }),
@@ -873,6 +1421,34 @@ window.__ModuleLoader__.load({
                     ),
                   ))
               : h('div', { style: Object.assign({ marginTop: 6 }, hint) }, '没找到匹配的记忆')
+            : null,
+        ),
+
+        // ---- 4.6 记忆网络（v2.6.0 联想可视化） ----
+        h(Sec, {
+          title: '记忆网络',
+          hint: '中心圆 = 自己（当前灵魂的人格信息）；外围自由散落的点 = 记忆（颜色 + 形状区分旧五类分类：事实 ● 蓝 / 偏好 ◆ 粉 / 事件 ■ 橙 / 约定 ⬢ 绿 / 自我 ▲ 紫）。连线 = 联想关系，由 Agent 自己判断、自己起名（不限于固定几种；连线颜色按关系种类自动分配）；从中心发散的浅灰细线是磁力线。',
+        },
+          h(Grid, null,
+            h(Btn, { onClick: () => setShowGraph((v) => !v) }, showGraph ? '收起网络图' : '显示网络图'),
+            h(Btn, { disabled: !nav.sidebarRight, onClick: () => { try { nav.sidebarRight.openTab(NAV_KIND); setMsg('已在右侧栏打开「记忆网络」') } catch (e) { setMsg('打开右侧栏失败：' + (e && e.message ? e.message : e)) } } }, '在右侧栏打开'),
+            h('span', { style: hint }, '节点 ' + notes.length + ' 个 · 连线 ' + ((d.relations && d.relations.edges && d.relations.edges.length) || 0) + ' 条'),
+          ),
+          h(RelateEditor, {
+            notes: notes,
+            edges: (d.relations && d.relations.edges) || [],
+            labels: (d.relations && d.relations.labels) || {},
+            listId: 'soul-grow-260-rel-kinds',
+            onAdd: (from, to, kind) => run({ action: 'relate.add', from, to, kind }),
+            onRemove: (from, to, kind) => run({ action: 'relate.remove', from, to, kind }),
+          }),
+          showGraph
+            ? h(MemoryGraph, {
+                notes: notes,
+                edges: (d.relations && d.relations.edges) || [],
+                labels: (d.relations && d.relations.labels) || {},
+                self: { name: ((d.souls || []).find((x) => x.id === d.activeSoulId) || {}).name || '', effective: (d.persona && d.persona.effective) || '' },
+              })
             : null,
         ),
 
@@ -978,17 +1554,20 @@ window.__ModuleLoader__.load({
             '存成「<目标>\\soul-grow-备份-年月日-时分秒\\」，里面有 state.json（配置）和 memory（全部记忆库）。拷到 U 盘或网盘就是完整留底。'),
 
           // 5.4 记忆库迁移
-          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '记忆库迁移（把库挪到别的盘）'),
+          h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '记忆库迁移（只搬当前会话的这一个库）'),
           h(Grid, null,
-            h('span', { style: Object.assign({ width: 64 }, hint) }, '原位置'),
+            h('span', { style: Object.assign({ width: 64 }, hint) }, '当前库'),
             h('span', { style: { fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all', color: C.dim, flex: 1, minWidth: 180 } },
-              (d.library && d.library.mode === 'files' && d.library.root) || '（未启用文件模式）'),
+              (() => {
+                const lib = ((d.library && d.library.libraries) || []).find((x) => x.folderId === (activeFolder && activeFolder.id))
+                return lib ? lib.root : '（未启用文件模式）'
+              })()),
           ),
           h(Grid, { style: { marginTop: 6 } },
             h('span', { style: Object.assign({ width: 64 }, hint) }, '目标位置'),
             h('input', {
               value: moveTo,
-              placeholder: '选一个空文件夹，例如 D:\\soul-grow-memory',
+              placeholder: '选一个空文件夹，作为这个会话记忆库的新位置',
               onChange: (e) => setMoveTo(e.target.value),
               style: Object.assign({}, input, { flex: 1, minWidth: 180 }),
             }),
@@ -1008,11 +1587,11 @@ window.__ModuleLoader__.load({
               disabled: busy || !moveTo.trim(),
               onClick: () => {
                 const to = moveTo.trim()
-                if (!confirm('把记忆库搬到：\n' + to + '\n\n会先复制并核对条数，成功后才切换；旧目录改名保留、不删除。继续？')) return
+                if (!confirm('把当前会话的记忆库搬到：\n' + to + '\n\n只搬这一个分库，总库和其他会话不动；先复制核对，成功后才切换，旧目录改名保留。继续？')) return
                 setBusy(true)
                 setMsg('')
                 api
-                  .post({ action: 'files.migrate', targetDir: to })
+                  .post({ action: 'files.migrate', targetDir: to, folderId: (activeFolder && activeFolder.id) || '' })
                   .then((nx) => {
                     if (nx && nx.ok) {
                       const m = nx.migration || {}
@@ -1032,7 +1611,7 @@ window.__ModuleLoader__.load({
             }, '开始迁移'),
           ),
           h('div', { style: Object.assign({ marginTop: 6 }, hint) },
-            '顺序是：复制 → 核对条数 → 切换配置 → 旧目录改名。中途失败不动原库，原位置照样能用。'),
+            '这里只搬「' + ((activeFolder && activeFolder.name) || '当前会话') + '」这一个库：总库和其他会话的记忆库都不动。顺序是复制 → 核对条数 → 切换 → 旧目录改名。'),
 
           // 5.5 人格包
           h('div', { style: { fontWeight: 600, fontSize: 13, margin: '16px 0 6px' } }, '人格包（单个人格或整机打包）'),
@@ -1046,41 +1625,6 @@ window.__ModuleLoader__.load({
           h('div', { style: Object.assign({ marginTop: 6 }, hint) },
             '「导出人格包」= 配置 + 记忆打成一个 .dshpersona；「导入 persona.json」= 只换人格、不动记忆。导入会整体替换当前状态，导入前先导出一份。'),
           d.exported ? h('div', { style: Object.assign({ marginTop: 6 }, hint) }, '已导出：' + d.exported) : null,
-        ),
-
-        // 5.6 实验性功能（默认关，标注不稳定）
-        h(Sec, {
-          title: '实验性功能（不稳定）',
-          hint: '这些是从 soul-core 移植过来的验证方向，目前处于实验性验证阶段，默认关闭。开启前建议先导出一份人格包；出现异常先关掉总开关即可回到稳定行为。',
-        },
-          h(Grid, null,
-            h('span', { style: { fontSize: 13, fontWeight: 600 } }, '总开关'),
-            h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 } },
-              h('input', {
-                type: 'checkbox',
-                checked: !!(d.experimental && d.experimental.enabled),
-                onChange: (e) => run({ action: 'experimental', experimental: Object.assign({}, d.experimental || {}, { enabled: e.target.checked }) }),
-              }),
-              '开启实验性增强',
-            ),
-          ),
-          h('div', { style: hint }, '关闭时与稳定版完全一致：不追加提示词、不写任何文件、不改任何数据。'),
-          ['links', 'educate', 'heartbeat'].map((k) =>
-            h('label', { key: k, style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, marginTop: 6 } },
-              h('input', {
-                type: 'checkbox',
-                checked: !!(d.experimental && d.experimental[k]),
-                onChange: (e) => run({ action: 'experimental', experimental: Object.assign({}, d.experimental || {}, { [k]: e.target.checked }) }),
-              }),
-              k === 'links' ? '联想：注入时带出 1–2 条相关记忆'
-                : k === 'educate' ? '教育：约定 / 自我 / 主人准则当硬约束'
-                  : '心跳：手动整理并写日记（只写日志，不动记忆）',
-            ),
-          ),
-          h(Grid, { style: { marginTop: 10 } },
-            h(Btn, { disabled: busy || !(d.experimental && d.experimental.enabled), onClick: () => run({ action: 'experimental.tick' }) }, '跑一次心跳'),
-            h('span', { style: hint }, d.experimental && d.experimental.lastDiary ? '上次日记：' + d.experimental.lastDiary : '还没跑过心跳'),
-          ),
         ),
 
         h('div', { style: hint }, '状态文件：' + d.file + '（当前 ' + ((d.memory && d.memory.notes ? d.memory.notes.length : 0)) + ' 条记忆在内存）'),
@@ -1102,15 +1646,46 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sidebarRightTabs', 'sidebarRight'],
       apply(ctx) {
+        nav.sidebarRight = (ctx && ctx.sidebarRight) || null
         // 兼容：新版 DSH 若没有 slots.inject，就安静跳过设置页
         if (!ctx || !ctx.slots || typeof ctx.slots.inject !== 'function' || typeof ctx.slots.register !== 'function') {
           return
         }
         ctx.slots.inject('settings.section', () =>
-          ctx.slots.register({ name: 'settings.section', id: 'soul-grow', order: 40, label: 'soul-grow' }, SoulGrow),
+          ctx.slots.register({ name: 'settings.section', id: 'soul-grow-260', order: 40, label: 'soul-grow' }, SoulGrow),
         )
+        // 右侧栏「记忆网络」tab（v2.6.0 外显）：任意会话的右侧栏都能打开，引导页有入口
+        try {
+          if (ctx.sidebarRightTabs && typeof ctx.sidebarRightTabs.register === 'function') {
+            const def = {
+              id: TAB_ID,
+              kind: NAV_KIND,
+              title: () => '记忆网络',
+              keepMounted: true,
+              // 注意：guide 必须是「入口数组」，每项要有自己的 id（DSH 0.3.0 的 SidebarRightGuideEntry 契约）
+              guide: [
+                {
+                  id: 'memory-network',
+                  order: 20,
+                  title: () => '记忆网络',
+                  description: () => '记忆联想图：重要度、提及次数与彼此的关系',
+                },
+              ],
+            }
+            const reg = () => ctx.sidebarRightTabs.register(def)
+            if (typeof ctx.effect === 'function') ctx.effect(reg)
+            else reg()
+            ctx.slots.inject('sidebar.right.pane.tab', () =>
+              ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, MemoryNetworkTab),
+            )
+          }
+        } catch (e) {
+          try {
+            console.warn('[soul-grow-260] register network tab failed', e)
+          } catch {}
+        }
       },
     }
   },

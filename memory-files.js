@@ -46,6 +46,7 @@ export function createLibrary(options = {}) {
       `sessionId: ${esc(note.sessionId || '')}`,
       `origin: ${esc(note.origin || 'agent')}`,
       `summary: ${esc(note.summary || '')}`,
+      `relates: ${esc(JSON.stringify(Array.isArray(note.relates) ? note.relates : []))}`,
       `---`,
       '',
       String(note.text || ''),
@@ -55,7 +56,7 @@ export function createLibrary(options = {}) {
   }
 
   function parse(text, fallbackId) {
-    const out = { id: fallbackId, type: 'fact', importance: 3, createdAt: null, folder: '', sessionId: '', origin: 'agent', summary: null, text: '' }
+    const out = { id: fallbackId, type: 'fact', importance: 3, createdAt: null, folder: '', sessionId: '', origin: 'agent', summary: null, relates: [], text: '' }
     if (text.startsWith(FM)) {
       const end = text.indexOf('\n---', 3)
       if (end > 0) {
@@ -67,9 +68,16 @@ export function createLibrary(options = {}) {
           const v = line.slice(i + 1).trim()
           if (!k) continue
           if (k === 'importance') out.importance = Number(v) || 3
-          else if (k in out) out[k] = v
+          else if (k === 'relates') {
+            try {
+              const arr = JSON.parse(v)
+              out.relates = Array.isArray(arr) ? arr.filter((r) => r && typeof r.id === 'string' && typeof r.kind === 'string') : []
+            } catch {
+              out.relates = []
+            }
+          } else if (k in out) out[k] = v
         }
-        out.text = text.slice(end + 4).trim()
+        out.text = text.slice(end, end + 4).trim() === '---' ? text.slice(end + 4).trim() : text
       }
     } else {
       out.text = text.trim()
@@ -92,6 +100,9 @@ export function createLibrary(options = {}) {
       text: String(note.text || '').slice(0, 500),
       accessCount: Number(accessCount) || 0,
       lastUsedAt: lastUsedAt || null,
+      refer: Number.isFinite(Number(note.refer)) ? Number(note.refer) : Number(accessCount) || 0,
+      lastMentionAt: note.lastMentionAt || lastUsedAt || null,
+      relates: Array.isArray(note.relates) ? note.relates : [],
       deletedAt: deletedAt || null,
     }
   }
@@ -137,7 +148,7 @@ export function createLibrary(options = {}) {
       for (const f of readdirSync(deletedDir).filter((x) => x.endsWith('.md'))) {
         const id = f.replace(/\.md$/, '')
         if (entries.some((e) => e.id === id)) continue
-        entries.push({ id, folder: '', type: 'fact', importance: 3, createdAt: null, sessionId: null, origin: 'agent', summary: null, text: '', accessCount: 0, lastUsedAt: null, deletedAt: new Date().toISOString() })
+        entries.push({ id, folder: '', type: 'fact', importance: 3, createdAt: null, sessionId: null, origin: 'agent', summary: null, text: '', accessCount: 0, lastUsedAt: null, refer: 0, lastMentionAt: null, relates: [], deletedAt: new Date().toISOString() })
       }
     } catch {}
     writeIndex(entries)
@@ -169,6 +180,9 @@ export function createLibrary(options = {}) {
         text: String(e.text || ''),
         accessCount: Number(e.accessCount) || 0,
         lastUsedAt: e.lastUsedAt || null,
+        refer: Number.isFinite(Number(e.refer)) ? Number(e.refer) : Number(e.accessCount) || 0,
+        lastMentionAt: e.lastMentionAt || e.lastUsedAt || null,
+        relates: Array.isArray(e.relates) ? e.relates : [],
         mergedFrom: [],
         deletedAt: null,
       }

@@ -57,6 +57,10 @@ const ACTION_TEXT = {
   'persona.import': '导入人格卡',
   openFolder: '打开记忆库',
   'note.note': '记一条记忆',
+  'note.relate': '记忆连线',
+  'relate.add': '手动连线',
+  'relate.remove': '解除连线',
+  curve: '改遗忘曲线',
   'soul.ensure': '接入会话',
   'soul.create': '新建智能体',
   'soul.select': '切换智能体',
@@ -83,14 +87,17 @@ function summarize(detail) {
   if (typeof detail !== 'object') return clip(detail, 80)
   const parts = []
   if (detail.name) parts.push(clip(detail.name, 30))
-  if (detail.kind) parts.push(detail.kind === 'files' ? '切到文件模式' : '切回 JSON 模式')
+  if (detail.kind === 'files' || detail.kind === 'json') parts.push(detail.kind === 'files' ? '切到文件模式' : '切回 JSON 模式')
+  if (detail.kind && detail.kind !== 'files' && detail.kind !== 'json' && detail.from !== undefined && detail.to !== undefined) {
+    parts.push('「' + clip(detail.from, 26) + '」—[' + clip(detail.kind, 20) + ']→「' + clip(detail.to, 26) + '」')
+  }
   if (detail.enabled !== undefined) parts.push(detail.enabled ? '启用' : '停用')
   if (detail.notes !== undefined) parts.push(String(detail.notes) + ' 条')
   if (detail.renamed !== undefined) parts.push('改名 ' + detail.renamed + ' 个')
   if (Array.isArray(detail.pruned)) parts.push('删会话 ' + detail.pruned.length + ' 个')
   if (Array.isArray(detail.removedLibraries)) parts.push('移走记忆库 ' + detail.removedLibraries.length + ' 个')
-  if (detail.from && detail.to) parts.push('→ ' + clip(detail.to, 60))
-  else if (detail.to) parts.push('→ ' + clip(detail.to, 60))
+  if (detail.from && detail.to && !(detail.kind && detail.kind !== 'files' && detail.kind !== 'json')) parts.push('→ ' + clip(detail.to, 60))
+  else if (detail.to && !(detail.kind && detail.kind !== 'files' && detail.kind !== 'json')) parts.push('→ ' + clip(detail.to, 60))
   if (detail.file) parts.push(clip(detail.file, 60))
   if (detail.keptAt) parts.push('旧库已保留')
   if (!parts.length) {

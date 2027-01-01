@@ -1,11 +1,13 @@
 {
-  "name": "soul-grow",
-  "version": "2.5.0",
+  "name": "soul-grow-260",
+  "version": "2.6.1",
+  "private": true,
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.3.0-rc.4 <0.5.0-0"
   },
-  "description": "A persona that starts from one short seed and gradually grows from remembered interactions.",
+  "description": "soul-grow：会慢慢记住你的人格与记忆插件——遗忘曲线、联想关系网络（Agent 自主连线 + 用户手动连线）、记忆网络可视化。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -29,8 +31,10 @@
     "cordis.patch.yml",
     "locale",
     "icon.png",
-    "INSTALL.md",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md",
+    "ARCHITECTURE-2.6.md",
+    "LICENSE"
   ],
   "license": "MIT",
   "author": "soul-grow contributors",
@@ -40,13 +44,5 @@
     "persona",
     "memory",
     "cordis"
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/suman-manman/dsh-soul-grow.git"
-  },
-  "homepage": "https://github.com/suman-manman/dsh-soul-grow#readme",
-  "bugs": {
-    "url": "https://github.com/suman-manman/dsh-soul-grow/issues"
-  }
+  ]
 }

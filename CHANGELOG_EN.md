@@ -1,17 +1,58 @@
 # CHANGELOG (English, condensed)
 
-> The authoritative changelog is the Chinese [CHANGELOG.md](./CHANGELOG.md).
+> The full authoritative changelog is the Chinese [CHANGELOG.md](./CHANGELOG.md); this English file covers recent releases in condensed form.
 
-## 2.5.0 — 2026-12-06
+## 2.6.1 — 2027-01-01 · Stable release (replaces the 2.4 line)
 
-**Experimental: three directions validated in soul-core, off by default.**
+**Compatibility**: `engines.dsh = ">=0.3.0-rc.4 <0.5.0-0"`; verified on DSH 0.3.0-rc.4 and 0.4.0-rc.2 (on 0.4.0-rc.2: real web-profile boot, `/soul-grow/api` state / action / graph OK, client module served with the page).
 
-- New "Experimental" block in settings: master switch + links / educate / heartbeat toggles, marked experimental and unstable.
-- **Links**: when composing, pull in 1–2 related memories by character-bigram similarity (in memory only; no writes, no change to the recall algorithm).
-- **Educate**: agreements / self-knowledge / owner rules become hard constraints in the system prompt, plus a "how to use memories" section.
-- **Heartbeat**: a manual tidy-up that writes a diary to `logs/diary-YYYY-MM.md` (logs only; memories untouched).
-- **Off by default; when off, behaviour is identical to 2.4.0**: no extra prompt text, no file writes, no data changes. Export a persona pack before turning it on.
-- Self-test: **217 checks** (12 new experimental checks, including "prompt unchanged when off").
+**Relation network**
+- Relations are judged by the agent only: automatic "similar / series" edges removed; relation `kind` is no longer a five-value enum but any non-empty text (≤30 chars).
+- New tool `soul_relate` (link / unlink existing memories); "Manual link / unlink" added to the settings page and the right-sidebar panel.
+- Legend lists current relation kinds × counts dynamically; line colours auto-assigned per kind (the old five names keep their old colours).
+- Memory dots use shape + colour for the five types: fact ● blue / preference ◆ pink / event ■ orange / agreement ⬢ green / self ▲ purple.
+- Magnetic-line opacity slider (remembers last value); labels drawn on their own layer, extending outward from each node (no longer hidden behind dots); disc-shaped force layout.
+
+**Memory & thinking**
+- Injection = seeds + relation-chain neighbours (up to 3) + a "memory chain" section;
+- `soul_recall` accepts `keyword` (search) and `memoryId` (see one memory's relation neighbourhood); default also includes linked neighbours;
+- Sense of time & variables: every prompt gets "now / time since last talk / how to think in variables" (segmented conversations keep the reminder through the whole dialogue); each memory carries "written on / last mentioned / mentions / importance / type" tags.
+
+**Settings & cleanup**
+- Settings page exposes the five forgetting-curve coefficients (n / m / p / q / base) with "Save forgetting curve";
+- Removed dead "retentionK decay slider", obsolete `similarMin` / `seriesWindowMs`, auto `seriesId` / `seriesFor`.
+
+**Fixes**
+- session-scoped manual links no longer overwrite the persisted `activeSoulId`;
+- plain-text audit log no longer mislabels a relation name as a storage-mode switch; Chinese verbs added for note.relate / relate.add / relate.remove / curve;
+- `trim()` capacity eviction no longer counts trash entries;
+- mentions are counted once per conversation segment (10 minutes), no more inflation from prompt reassembly.
+
+Self-test: **281 passed / 0 failed**. README rewritten to Purpose / Installation / Usage / Effects + structure diagram (English edition available as README_EN.md).
+
+## 2.6.0 — 2026-12-20 · New memory architecture (first stable-enabled release)
+
+- Associative memory + forgetting curve + memory network graph first implemented (see Chinese CHANGELOG.md / ARCHITECTURE-2.6.md for details); importance moved to 1–10 with automatic ×2 migration from the old 1–5 scale; right-sidebar "memory network" panel added.
+- Originally an independent experimental build under package name `soul-grow-260`; later superseded by 2.6.1.
+
+## 2.4.2 — 2026-12-18
+
+**DSH 0.3.0-rc.4 compatibility**
+
+- `systemPrompt.section` now sets `interpolate: false`: from 0.3.0 prompt interpolation is on by default, so `{{...}}` in persona or memory text would be interpolated or fail on unknown variables.
+- `soul_note` no longer passes `minimum`/`maximum` on `importance` (the 0.3.0 tool schema subset rejects them); the range is in the description and still clamped in code.
+- Verified the other 0.3.0 surfaces: `ctx.tools.register` (no `when`), `webServer.register({kind:"prefix"})`, `ctx.slots.inject/register`, `window.__ModuleLoader__.load({id, factory})`, React 19 (no removed APIs) — all compatible.
+- Self-test: 193 checks.
+
+## 2.4-r1 — 2026-12-12
+
+**Single-session edition**: based on 2.4.0, groups are gone and each settings page belongs to one session.
+
+- Page 2 acts on the current session only: no in-group member switcher, no shared-library hints.
+- Page 1 is single-select: tick one session to open its settings; no more multi-select grouping.
+- **All grouping features removed**: group list, group, rename, remove, dissolve, shared memory and their docs. Old grouped data still loads and is shown per session.
+- **Library migration is per-library**: moves only the current session library, layout `<root>/<session 的记忆>/`; other libraries and the root stay put. The new parent is stored in `state.storage.folderRoots` and survives restarts.
+- Self-test: 193 checks (group tests removed, single-library migration tests added).
 
 ## 2.4.0 — 2026-12-05
 

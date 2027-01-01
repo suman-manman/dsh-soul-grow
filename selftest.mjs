@@ -1,7 +1,6 @@
 // Unit test for dsh-soul-grow v2: migration, memory engine, decay, bias, autonomy, API, storage.
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { apply } from './index.js'
@@ -190,7 +189,7 @@ writeFileSync(
 reset()
 const app = boot()
 check('初始只有种子', app.text().includes('测试种子'))
-check('默认准则 high', app.text().includes('只记重要度 ≥2'))
+check('默认准则 high', app.text().includes('只记重要度 ≥4'))
 
 const r1 = await app.note({ note: '主人喜欢深夜写代码', type: 'preference', importance: 4 })
 check('新增记忆', r1.ok === true && r1.count === 1, JSON.stringify(r1))
@@ -201,7 +200,7 @@ check('完全相同 → duplicate', dup.duplicate === true && dup.count === 1, J
 const merged = await app.note({ note: '主人很喜欢深夜写代码', type: 'preference', importance: 5 })
 check('相似 → 合并', merged.merged === true && merged.count === 1, JSON.stringify(merged))
 
-const offBias = await app.note({ note: '某个事实', type: 'event', importance: 2 })
+const offBias = await app.note({ note: '某个事实', type: 'event', importance: 4 })
 check('偏向为 1 仍可记（event 默认 1）', offBias.ok === true)
 
 const snapBias = await app.post({ action: 'bias', bias: { fact: 2, preference: 3, event: 0, agreement: 2, self: 1 } })
@@ -451,7 +450,7 @@ const backHome = await sg.post({ action: 'limits', limits: {} })
 check('切回原灵魂后记忆隔离', backHome.alive === 0, String(backHome.alive))
 const joined = await sg.post({ action: 'soul.create', name: '组员', folderId: soul2.folderId })
 const sharedFolder = joined.folders.find((f) => f.id === soul2.folderId)
-check('加入同一文件夹即组共享', sharedFolder && sharedFolder.soulIds.length === 2, JSON.stringify(sharedFolder))
+check('加入指定记忆文件夹', sharedFolder && sharedFolder.soulIds.length === 2, JSON.stringify(sharedFolder))
 const delOne = await sg.post({ action: 'soul.delete', id: soul2.id })
 check('删除非唯一灵魂', delOne.souls.length === 2, String(delOne.souls.length))
 const lastSoulId = delOne.souls[0].id
@@ -472,28 +471,7 @@ check('特质：温和偏离用常规措辞', tj.text().includes('不爱说笑')
 const tSnap = await tj.post({ action: 'persona', traits: { xi: 3 } })
 check('特质：未给的默认 5', !!tSnap.persona.traits && tSnap.persona.traits.xi === 3 && tSnap.persona.traits.nu === 5, JSON.stringify(tSnap.persona.traits))
 
-// ---------- K. 会话即智能体 / 勾选成组 ----------
-reset()
-const sk = boot()
-const k1 = await sk.post({ action: 'soul.ensure', sessionId: 'sess-a' })
-check('ensure：按会话建灵魂', k1.souls.some((s) => (s.sessions || []).includes('sess-a')))
-await sk.post({ action: 'add', note: 'A 会话的记忆', type: 'fact', importance: 3 })
-const k2 = await sk.post({ action: 'soul.ensure', sessionId: 'sess-b' })
-check('ensure：第二个会话独立', k2.souls.filter((s) => (s.sessions || []).length).length === 2, JSON.stringify(k2.souls.map((s) => s.sessions)))
-await sk.post({ action: 'add', note: 'B 会话的记忆', type: 'fact', importance: 3 })
-const groupedK = await sk.post({ action: 'soul.group', sessionIds: ['sess-a', 'sess-b'] })
-const sharedK = groupedK.folders.find((f) => f.soulIds.length === 2)
-check('成组：两会话共用一个文件夹', !!sharedK, JSON.stringify(groupedK.folders))
-check('成组：记忆合并', sharedK && sharedK.notes === 2, JSON.stringify(sharedK))
-const afterK = await sk.post({ action: 'limits', limits: {} })
-check('成组后两个会话看到同样的记忆', afterK.alive === 2, String(afterK.alive))
-const unK = await sk.post({ action: 'soul.ungroup', sessionId: 'sess-b' })
-const withNotes = unK.folders.filter((f) => f.notes > 0)
-check('拆组：各自独立', withNotes.length === 2, JSON.stringify(withNotes))
-const needTwo = await sk.post({ action: 'soul.group', sessionIds: ['sess-a'] })
-check('成组：少于两个会话被拒', needTwo.ok === false && needTwo.reason === 'need-two')
-
-// ---------- L. v2.1：编号跨文件夹唯一 / 解散组 / 指名绑定 ----------
+// ---------- L. 编号跨文件夹唯一 / 指名绑定 ----------
 reset()
 const sl = boot()
 await sl.post({ action: 'soul.ensure', sessionId: 'sess-x' })
@@ -504,20 +482,6 @@ const raw = JSON.parse(readFileSync(STATE, 'utf8'))
 const allIds = Object.values(raw.folders).flatMap((f) => f.notes.map((n) => n.id))
 check('编号跨文件夹不重复', new Set(allIds).size === allIds.length, JSON.stringify(allIds))
 
-const groupedL = await sl.post({ action: 'soul.group', sessionIds: ['sess-x', 'sess-y'] })
-const sharedL = groupedL.folders.find((f) => f.soulIds.length === 2)
-const dissolved = await sl.post({ action: 'group.dissolve', folderId: sharedL.id })
-const groupsLeft = dissolved.folders.filter((f) => f.soulIds.length > 1)
-check('解散组：不再有共享文件夹', groupsLeft.length === 0, JSON.stringify(dissolved.folders))
-check('解散组：记忆留在留存者手里', dissolved.folders.some((f) => f.notes >= 1), JSON.stringify(dissolved.folders))
-const rawAfterDissolve = JSON.parse(readFileSync(STATE, 'utf8'))
-const idsAfterDissolve = Object.values(rawAfterDissolve.folders).flatMap((f) => f.notes.map((n) => n.id))
-check('解散组后编号仍唯一', new Set(idsAfterDissolve).size === idsAfterDissolve.length, JSON.stringify(idsAfterDissolve))
-
-const unUn = await sl.post({ action: 'soul.ungroup', sessionId: 'sess-y' })
-const rawUngroup = JSON.parse(readFileSync(STATE, 'utf8'))
-const idsUngroup = Object.values(rawUngroup.folders).flatMap((f) => f.notes.map((n) => n.id))
-check('拆组复制记忆时重新发号', new Set(idsUngroup).size === idsUngroup.length, JSON.stringify(idsUngroup))
 
 reset()
 const sb = boot()
@@ -533,7 +497,7 @@ check('指名绑定：不会多建灵魂', boundSb.souls.length === 2, String(bo
 // ---------- M. v2.2 文件记忆库 ----------
 reset()
 const sm = boot()
-await sm.note({ note: '文件模式的第一条记忆', type: 'fact', importance: 3 })
+await sm.note({ note: '文件模式的第一条记忆', type: 'fact', importance: 5 })
 const switched = await sm.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
 check('切到文件模式', switched.ok === true && switched.library.mode === 'files', JSON.stringify(switched.library))
 const libFid = switched.folders[0].id
@@ -627,7 +591,7 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   const okDir = await sp.post({ action: 'storage', externalDir: EXT })
   check('正常的独立目录可以设置', okDir.ok !== false && okDir.storage && okDir.storage.externalDir === EXT)
 }
-// ---------- Q. 记忆库搬家 ----------
+// ---------- Q. 单库搬家（只搬当前会话的分库）----------
 {
   reset()
   const rnd = () => Math.random().toString(36).slice(2, 8)
@@ -636,38 +600,49 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   await sq.post({ action: 'add', note: '搬家测试乙 ' + rnd(), type: 'preference', importance: 4 })
   const qMode = await sq.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
   const qFid = qMode.folders[0].id
-  const beforeCount = mdUnder(LIB, 'notes').length
+  const qLib = (qMode.library.libraries || []).find((x) => x.folderId === qFid)
+  const qDir = qLib ? basename(qLib.root) : qFid
+  const beforeCount = qMode.alive
 
-  const same = await sq.post({ action: 'files.migrate', targetDir: LIB })
-  check('搬家：拒绝原地', same.ok === false && same.reason === 'same-dir', JSON.stringify(same).slice(0, 100))
-  const nested = await sq.post({ action: 'files.migrate', targetDir: join(LIB, 'sub') })
-  check('搬家：拒绝目标在库内部', nested.ok === false && nested.reason === 'nested', JSON.stringify(nested).slice(0, 100))
-  const rel = await sq.post({ action: 'files.migrate', targetDir: 'relative-dir' })
-  check('搬家：拒绝相对路径', rel.ok === false && rel.reason === 'relative')
+  // 第二个会话：独立分库，搬家时不能动（先建独立灵魂再绑定，避免 ensure 认领默认灵魂）
+  const q2 = await sq.post({ action: 'soul.create', name: '别的会话' })
+  const otherSoul = q2.souls.find((x) => x.name === '别的会话')
+  await sq.post({ action: 'soul.ensure', sessionId: 'q-other', soulId: otherSoul.id })
+  await sq.post({ action: 'add', note: '别的会话的记忆 ' + rnd(), type: 'fact', importance: 3 })
+  const otherFid = otherSoul.folderId
+  await sq.post({ action: 'soul.select', id: qMode.souls[0].id })
+
+  const same = await sq.post({ action: 'files.migrate', targetDir: LIB, folderId: qFid })
+  check('单库搬家：拒绝原地', same.ok === false && same.reason === 'same-dir', JSON.stringify(same).slice(0, 100))
+  const nested = await sq.post({ action: 'files.migrate', targetDir: join(LIB, 'sub'), folderId: qFid })
+  check('单库搬家：拒绝目标在总库内部', nested.ok === false && nested.reason === 'nested', JSON.stringify(nested).slice(0, 100))
+  const rel = await sq.post({ action: 'files.migrate', targetDir: 'relative-dir', folderId: qFid })
+  check('单库搬家：拒绝相对路径', rel.ok === false && rel.reason === 'relative')
   mkdirSync(LIB2, { recursive: true })
   writeFileSync(join(LIB2, 'someone.txt'), 'not mine')
-  const notEmpty = await sq.post({ action: 'files.migrate', targetDir: LIB2 })
-  check('搬家：拒绝非空目标', notEmpty.ok === false && notEmpty.reason === 'not-empty', JSON.stringify(notEmpty).slice(0, 100))
-  check('搬家：拒绝后原库没被动', mdUnder(LIB, 'notes').length === beforeCount)
+  const notEmpty = await sq.post({ action: 'files.migrate', targetDir: LIB2, folderId: qFid })
+  check('单库搬家：拒绝非空目标', notEmpty.ok === false && notEmpty.reason === 'not-empty', JSON.stringify(notEmpty).slice(0, 100))
+  check('单库搬家：拒绝后原库没被动', mdUnder(join(LIB, qDir), 'notes').length === beforeCount)
   rmSync(LIB2, { recursive: true, force: true })
 
-  const moved = await sq.post({ action: 'files.migrate', targetDir: LIB2 })
-  check('搬家：迁移成功', moved.ok === true && moved.library.root === resolve(LIB2), JSON.stringify(moved.library || moved).slice(0, 140))
-  check('搬家：目标条数一致', mdUnder(LIB2, 'notes').length === beforeCount, String(beforeCount))
-  check('搬家：旧目录改名保留', !!(moved.migration && moved.migration.keptAt) && existsSync(moved.migration.keptAt))
-  check('搬家：原库位置已不在', !existsSync(LIB))
-  check('搬家：召回仍能读到', sq.sections[0].text({}).includes('搬家测试甲'))
+  const moved = await sq.post({ action: 'files.migrate', targetDir: LIB2, folderId: qFid })
+  check('单库搬家：迁移成功', moved.ok === true && moved.migration && moved.migration.folderId === qFid, JSON.stringify(moved.migration || {}).slice(0, 140))
+  check('单库搬家：目标条数一致', mdUnder(join(LIB2, qDir), 'notes').length === beforeCount, String(beforeCount))
+  check('单库搬家：旧目录改名保留', !!(moved.migration && moved.migration.keptAt) && existsSync(moved.migration.keptAt))
+  check('单库搬家：原位置已不在', !existsSync(join(LIB, qDir)))
+  check('单库搬家：召回仍能读到', sq.sections[0].text({}).includes('搬家测试甲'))
 
   const sq2 = boot()
+  console.log('DEBUG text=' + JSON.stringify(String(sq2.sections[0].text({})).slice(0, 600)))
   const re = await sq2.post({ action: 'limits', limits: {} })
-  check('搬家：重启后从新库读回', re.alive === beforeCount && sq2.sections[0].text({}).includes('搬家测试甲'), String(re.alive))
-  const again = await sq2.post({ action: 'files.migrate', targetDir: join(LIB2, 'inside') })
-  check('搬家：换库后仍守卫库内', again.ok === false && again.reason === 'nested', JSON.stringify(again).slice(0, 100))
+  check('单库搬家：重启后从新库读回', re.alive === beforeCount && sq2.sections[0].text({}).includes('搬家测试甲'), String(re.alive) + ' / ' + JSON.stringify(re.folders))
+  const otherRoot = libRootOf(moved, otherFid)
+  check('单库搬家：其他库没动', mdUnder(otherRoot, 'notes').length === 1, String(mdUnder(otherRoot, 'notes').length) + ' / ' + otherRoot)
 
-  reset() // 收尾：别把搬家出来的旧库备份留在测试目录里
+  reset()
 }
 
-// ---------- R. 一库一文件夹：单智能体 / 智能体组 ----------
+// ---------- R. 一库一文件夹（单会话）----------
 {
   reset()
   const rnd = () => Math.random().toString(36).slice(2, 8)
@@ -681,21 +656,21 @@ check('重启后记忆数一致', snap2.alive === 1, String(snap2.alive))
   await sr.post({ action: 'soul.select', id: soulB.id })
   await sr.post({ action: 'add', note: '乙的库 ' + rnd(), type: 'fact', importance: 3 })
 
-  // 丙 与 乙 同组（同一个记忆文件夹 = 同一个库）
-  const madeC = await sr.post({ action: 'soul.create', name: '丙', folderId: soulB.folderId })
+  // 丙：独立记忆文件夹
+  const madeC = await sr.post({ action: 'soul.create', name: '丙' })
   const soulC = madeC.souls.find((s) => s.name === '丙')
   await sr.post({ action: 'soul.select', id: soulC.id })
   await sr.post({ action: 'add', note: '丙的库 ' + rnd(), type: 'fact', importance: 3 })
 
   const rm = await sr.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
-  check('一库一文件夹：每个记忆文件夹一个库目录', (rm.library.libraries || []).length === 2, JSON.stringify((rm.library.libraries || []).map((x) => x.root)))
+  check('一库一文件夹：每个记忆文件夹一个库目录', (rm.library.libraries || []).length === 3, JSON.stringify((rm.library.libraries || []).map((x) => x.root)))
   const libA = libRootOf(rm, fidA)
 const libB = libRootOf(rm, soulB.folderId)
 check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes')) && existsSync(join(libA, 'notes')), JSON.stringify(readdirSync(LIB)))
   check('一库一文件夹：甲库 1 条', mdUnder(libA, 'notes').length === 1, String(mdUnder(libA, 'notes').length))
-  check('一库一文件夹：组库 2 条', mdUnder(libB, 'notes').length === 2, String(mdUnder(libB, 'notes').length))
+  check('一库一文件夹：乙库 1 条', mdUnder(libB, 'notes').length === 1, String(mdUnder(libB, 'notes').length))
   check('一库一文件夹：三个库文件总数为 3', mdUnder(LIB, 'notes').length === 3, String(mdUnder(LIB, 'notes').length))
-  check('一库一文件夹：当前智能体只读到自己的 2 条', rm.alive === 2, String(rm.alive))
+  check('一库一文件夹：当前智能体只读到自己的 1 条', rm.alive === 1, String(rm.alive))
 
   const hits = await sr.get('/soul-grow/api/search?q=' + encodeURIComponent('乙的库'))
   check('搜索跨库命中', hits.ok && hits.hits.length === 1, JSON.stringify(hits).slice(0, 120))
@@ -703,7 +678,7 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
 
   const sr2 = boot()
   const snapR = await sr2.post({ action: 'limits', limits: {} })
-  check('一库一文件夹：重启后当前库 2 条', snapR.alive === 2, String(snapR.alive))
+  check('一库一文件夹：重启后当前库 1 条', snapR.alive === 1, String(snapR.alive))
   check('一库一文件夹：重启后另一库还在', mdUnder(libA, 'notes').length === 1, String(mdUnder(libA, 'notes').length))
   reset()
 }
@@ -873,16 +848,6 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
   check('人格卡：导入后卡跟着变', existsSync(join(vDir2, 'persona.json')) && JSON.parse(readFileSync(join(vDir2, 'persona.json'), 'utf8')).name === '导入来的名字')
   rmSync(cardFile, { force: true })
 
-  // 组：两个智能体共用一个库，各有自己的 personal/<id>/
-  reset()
-  const sg = boot()
-  const gMade = await sg.post({ action: 'soul.group', sessionIds: ['s-g1', 's-g2'], sessionTitles: ['组甲', '组乙'] })
-  const gMode = await sg.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
-  const gFid = gMade.folders[0].id
-  const gRoot = libRootOf(gMode, gFid)
-  const gSouls = gMode.souls.map((s) => s.id)
-  check('人格卡：组里每个智能体各一份', gSouls.length === 2 && gSouls.every((id) => existsSync(join(gRoot, 'personal', id, 'persona.json'))), JSON.stringify(gSouls))
-  reset()
 }
 
 // ---------- W. 整机备份（配置 + 记忆）----------
@@ -941,50 +906,380 @@ check('一库一文件夹：根下就是库目录', !existsSync(join(LIB, 'notes
   check('cordis.patch.yml 首字符是 -', readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8').trimStart().charAt(0) === '-')
 }
 
-// ---------- N. 实验性功能（默认关） ----------
+// ---------- Y. v2.6.0 记忆架构：联想 + 遗忘曲线 + 迁移 ----------
 {
-  console.log('\n--- N. 实验性功能 ---')
-  const { normalizeExperimental, buildLinks, relatedNotes, composeEducation, tickDiary } = await import('./experimental.js')
-  const ex = normalizeExperimental(undefined)
-  check('实验功能默认关闭', ex.enabled === false && ex.links === true && ex.educate === true)
-  check('实验开关保留布尔值', normalizeExperimental({ enabled: true, links: false }).enabled === true)
-
-  const a = { id: 'a1', type: 'preference', text: '主人喜欢短句，说话别啰嗦', createdAt: new Date().toISOString() }
-  const b = { id: 'b1', type: 'preference', text: '主人喜欢短句，说话别啰嗦呀', createdAt: new Date().toISOString() }
-  const c = { id: 'c1', type: 'fact', text: '服务器在 D 盘', createdAt: new Date().toISOString() }
-  const links = buildLinks([a, b, c])
-  check('联想图给相似记忆连边', (links.get('a1') || []).some((x) => x.to === 'b1'), JSON.stringify(links.get('a1')))
-  const rel = relatedNotes([a, b, c], ['a1'], { limit: 2 })
-  check('相关记忆捞得到', rel.length >= 1 && rel[0].note.id === 'b1', JSON.stringify(rel.map((x) => x.note.id)))
-
-  const edu = composeEducation(
-    [
-      { id: 'e1', type: 'agreement', text: '以后别叫我老大，叫主人' },
-      { id: 'e2', type: 'self', text: '我是桌面上的小女仆' },
-      { id: 'e3', type: 'preference', text: '喜欢短句' },
-    ],
-    { userRules: '不许动手机' },
-  )
-  const eduText = edu.join('\n')
-  check('教育段含主人准则', eduText.includes('不许动手机'))
-  check('教育段含约定与自我', eduText.includes('约定') && eduText.includes('你对自己的认识'))
-  check('教育段含记忆怎么用', eduText.includes('你记得的事该怎么用'))
-
-  const logs = mkdtempSync(join(tmpdir(), 'soul-grow-exp-'))
-  const r = tickDiary({ auditDir: logs }, [a, b, c], {})
-  check('心跳写了日记', !!r.diary && existsSync(r.diary), String(r.diary))
-  check('心跳统计相似对', r.similar >= 1, String(r.similar))
-  rmSync(logs, { recursive: true, force: true })
-
-  // 提示词层：关闭时与稳定版一致，开启后追加教育段
+  // Y1 默认值 / 新尺度
   reset()
-  const exp = boot()
-  await exp.post({ action: 'add', note: '以后别叫我老大，叫主人', type: 'agreement', importance: 5 })
-  check('实验关闭时不追加教育段', !exp.text().includes('约定（主人明确要求过的'))
-  await exp.post({ action: 'experimental', experimental: { enabled: true, links: true, educate: true, heartbeat: false } })
-  check('实验开启后追加教育段', exp.text().includes('约定（主人明确要求过的'))
-  const snap = await exp.post({ action: 'experimental.tick' })
-  check('实验心跳接口可用', !!(snap.tick && snap.tick.diary), JSON.stringify(snap.tick || null).slice(0, 60))
+  const y = boot()
+  let ys = await y.post({ action: 'limits', limits: {} })
+  const cv = ys.memory.curve || {}
+  check('2.6：默认曲线 base=0.5 / n=m=p=q=1', cv.base === 0.5 && cv.n === 1 && cv.m === 1 && cv.p === 1 && cv.q === 1, JSON.stringify(cv))
+  check('2.7：curve 不再含废弃字段 similarMin / seriesWindowMs', !('similarMin' in cv) && !('seriesWindowMs' in cv), JSON.stringify(Object.keys(cv)))
+  check('2.7：limits 默认不再含 retentionK', !('retentionK' in ys.limits), JSON.stringify(ys.limits))
+  check('2.6：默认 high 门槛 4（新 1–10 尺度）', ys.memory.highRule.minImportance === 4)
+  check('2.6：提示词写 importance 1–10 与 relates', y.text().includes('importance 1–10') && y.text().includes('relates'))
+
+  // Y2 重要度范围 1–10（写入夹取）
+  await y.post({ action: 'add', note: '重要度十的记忆', type: 'preference', importance: 10 })
+  await y.post({ action: 'add', note: '重要度超界的记忆', type: 'fact', importance: 99 })
+  await y.post({ action: 'add', note: '重要度为零的记忆', type: 'fact', importance: 0 })
+  ys = await y.post({ action: 'limits', limits: {} })
+  const yImp = (t) => ys.memory.notes.find((n) => n.text.includes(t))
+  check('2.6：重要度 10 保留', yImp('重要度十').importance === 10)
+  check('2.6：重要度 >10 夹到 10', yImp('重要度超界').importance === 10)
+  check('2.6：重要度 0 夹到 1', yImp('重要度为零').importance === 1)
+
+  // Y3 新记忆字段 + 保底分 + refer 被注入刷新
+  const z = yImp('重要度为零')
+  check('2.6：新记忆 refer=0 / lastMentionAt=null / 不再生成 seriesId', z.refer === 0 && z.lastMentionAt === null && !('seriesId' in z), JSON.stringify({ r: z.refer, l: z.lastMentionAt, hasSeries: 'seriesId' in z }))
+  check('2.6：无提及无关联的新记忆仍有保底分（>0）', z.score > 0, String(z.score))
+  check('2.6：程度字段存在', typeof z.degree === 'number' && typeof z.score === 'number')
+  y.text({})
+  ys = await y.post({ action: 'limits', limits: {} })
+  const z2 = ys.memory.notes.find((n) => n.id === z.id)
+  check('2.6：被注入一次 → refer+1 且 lastMentionAt 写入', z2.refer === 1 && !!z2.lastMentionAt, JSON.stringify({ r: z2.refer, l: z2.lastMentionAt }))
+
+  // Y4 重要度越高分数越高
+  reset()
+  const cmp = boot()
+  await cmp.post({ action: 'add', note: '甲重要度高的记忆', type: 'fact', importance: 10 })
+  await cmp.post({ action: 'add', note: '乙重要度低的记忆', type: 'fact', importance: 2 })
+  const cs = await cmp.post({ action: 'limits', limits: {} })
+  const hi = cs.memory.notes.find((n) => n.text.includes('甲重要度'))
+  const lo = cs.memory.notes.find((n) => n.text.includes('乙重要度'))
+  check('2.6：重要度高的分数更高', hi.score > lo.score, hi.score + ' vs ' + lo.score)
+
+  // Y5 refer 越多分数越高（重复写入同一条 = 被提及）
+  reset()
+  const cmp2 = boot()
+  await cmp2.post({ action: 'add', note: '被提及的记忆', type: 'fact', importance: 6 })
+  await cmp2.post({ action: 'add', note: '安静的记忆', type: 'fact', importance: 6 })
+  await cmp2.note({ note: '被提及的记忆', type: 'fact', importance: 6 })
+  await cmp2.note({ note: '被提及的记忆', type: 'fact', importance: 6 })
+  const cs2 = await cmp2.post({ action: 'limits', limits: {} })
+  const hit = cs2.memory.notes.find((n) => n.text === '被提及的记忆')
+  const quiet = cs2.memory.notes.find((n) => n.text === '安静的记忆')
+  check('2.6：重复写入 refer+1', hit && hit.refer === 2 && hit.accessCount === 2, JSON.stringify(hit && { r: hit.refer, a: hit.accessCount }))
+  check('2.6：refer 越多分数越高', hit.score > quiet.score, hit.score + ' vs ' + quiet.score)
+
+  // Y6 时间衰减：越久没被提及分数越低（沿用 C 段构造的 30 天前 vs 刚刚）
+  const dsnap = await dec.post({ action: 'limits', limits: {} })
+  const oldN = dsnap.memory.notes.find((n) => String(n.text).includes('三十天前'))
+  const newN = dsnap.memory.notes.find((n) => String(n.text).includes('刚刚记住'))
+  check('2.6：越久没被提及分数越低', !!oldN && !!newN && oldN.score < newN.score, JSON.stringify({ old: oldN && oldN.score, new: newN && newN.score }))
+
+  // Y7 关系只由 Agent 自己判断：程序不再按内容相似自动连边
+  reset()
+  const sim = boot()
+  await sim.post({ action: 'add', note: '主人最喜欢的水果是草莓和蓝莓', type: 'preference', importance: 7 })
+  await sim.post({ action: 'add', note: '主人最喜欢的水果是草莓和蓝莓呀', type: 'fact', importance: 7 })
+  const ss = await sim.post({ action: 'limits', limits: {} })
+  check('2.7：不再自动判定相似关系（没标 relates 就没有边）', ss.relations.edges.length === 0 && ss.relations.kinds.length === 0, JSON.stringify(ss.relations.edges))
+  check('2.7：没标关系时 relate 都是 0', ss.memory.notes.every((n) => n.relate === 0), JSON.stringify(ss.memory.notes.map((n) => n.relate)))
+
+  // Y8 关系只来自 Agent 判断：同会话写的多条也不再自动归系列
+  reset()
+  const ser = boot()
+  await ser.note({ note: '今天去公园散步看到了樱花', type: 'event', importance: 6 })
+  await ser.note({ note: '公园旁边新开了一家咖啡店', type: 'event', importance: 6 })
+  const ssr = await ser.post({ action: 'limits', limits: {} })
+  check('2.7：同会话多条记忆不再自动连系列边', ssr.relations.edges.length === 0, JSON.stringify(ssr.relations.edges.map((e) => e.kind)))
+  check('2.7：不再生成 seriesId（系列自动归组已整段移除）', ssr.memory.notes.length === 2 && ssr.memory.notes.every((n) => !('seriesId' in n)), JSON.stringify(ssr.memory.notes.map((n) => n.seriesId)))
+
+  // Y9 显式关联（soul_note relates: 因果/包含/系统）
+  reset()
+  const rel = boot()
+  await rel.note({ note: '主人说下雨天膝盖会疼', type: 'fact', importance: 7 })
+  let rsnap = await rel.post({ action: 'limits', limits: {} })
+  const idA = rsnap.memory.notes[0].id
+  await rel.note({ note: '明天有雨，记得提醒主人带伞', type: 'event', importance: 7, relates: [{ id: idA, kind: 'causal' }] })
+  await rel.note({ note: '一条带了不存在编号的小事', type: 'fact', importance: 6, relates: [{ id: 'A-0000-00-00-00-00-0000', kind: 'causal' }] })
+  rsnap = await rel.post({ action: 'limits', limits: {} })
+  check('2.6：显式 causal 关联被记录成边', rsnap.relations.edges.some((e) => e.kind === 'causal'), JSON.stringify(rsnap.relations.edges.map((e) => e.kind)))
+  check('2.6：显式关联计入双方的 relate', rsnap.memory.notes.find((n) => n.id === idA).relate >= 1)
+  const badRel = rsnap.memory.notes.find((n) => n.text.includes('不存在编号'))
+  check('2.6：指向不存在记忆的 relates 被忽略', !!badRel && Array.isArray(badRel.relates) && badRel.relates.length === 0)
+  check('2.6：快照的 kinds 只列本图实际出现的关系', rsnap.relations.kinds.includes('causal') && !rsnap.relations.kinds.includes('systemic'), JSON.stringify(rsnap.relations.kinds))
+
+  // Y9b Agent 自主定关系名（不限于五种）+ soul_relate 工具给已有记忆连线/取消
+  reset()
+  const free = boot()
+  await free.note({ note: '主人喜欢喝乌龙茶', type: 'preference', importance: 7 })
+  const fs0 = await free.post({ action: 'limits', limits: {} })
+  const fid = fs0.memory.notes[0].id
+  await free.note({ note: '乌龙茶要泡三分钟', type: 'fact', importance: 6, relates: [{ id: fid, kind: '喜欢的原因' }] })
+  let fsnap = await free.post({ action: 'limits', limits: {} })
+  check('2.7：Agent 自起关系名（喜欢的原因）成为边', fsnap.relations.edges.some((e) => e.kind === '喜欢的原因'), JSON.stringify(fsnap.relations.edges.map((e) => e.kind)))
+  check('2.7：kinds 反映自定义关系名', fsnap.relations.kinds.length === 1 && fsnap.relations.kinds[0] === '喜欢的原因', JSON.stringify(fsnap.relations.kinds))
+  const f2 = fsnap.memory.notes.find((n) => n.text.includes('泡三分钟')).id
+  const toolRel = free.tools.soul_relate
+  const addR = await toolRel.execute({ from: fid, to: f2, kind: '冲泡方法' })
+  check('2.7：soul_relate 给已有记忆连线（自定关系名）', addR.ok === true && addR.kind === '冲泡方法', JSON.stringify(addR))
+  fsnap = await free.post({ action: 'limits', limits: {} })
+  check('2.7：soul_relate 的边出现在快照', fsnap.relations.edges.some((e) => e.kind === '冲泡方法' && ((e.source === fid && e.target === f2) || (e.source === f2 && e.target === fid))), JSON.stringify(fsnap.relations.edges))
+  const again = await toolRel.execute({ from: fid, to: f2, kind: '冲泡方法' })
+  check('2.7：同一关系重复连不重复', again.ok === true && fsnap.relations.edges.filter((e) => e.kind === '冲泡方法').length === 1)
+  const selfR = await toolRel.execute({ from: fid, to: fid, kind: '测试' })
+  check('2.7：记忆不能和自己连关系', selfR.ok === false && selfR.reason === 'same', JSON.stringify(selfR))
+  const emptyR = await toolRel.execute({ from: fid, to: f2, kind: '   ' })
+  check('2.7：空关系名被拒', emptyR.ok === false && emptyR.reason === 'empty-kind', JSON.stringify(emptyR))
+  const badToR = await toolRel.execute({ from: fid, to: 'A-0000-00-00-00-00-0000', kind: '测试' })
+  check('2.7：目标记忆不存在被拒', badToR.ok === false && badToR.reason === 'bad-to', JSON.stringify(badToR))
+  const rmR = await toolRel.execute({ from: fid, to: f2, kind: '冲泡方法', remove: true })
+  fsnap = await free.post({ action: 'limits', limits: {} })
+  check('2.7：soul_relate remove 取消关系', rmR.ok === true && !fsnap.relations.edges.some((e) => e.kind === '冲泡方法'), JSON.stringify(fsnap.relations.edges.map((e) => e.kind)))
+
+  // Y9c 用户主动连线：设置动作 relate.add / relate.remove
+  const relAdd = await free.post({ action: 'relate.add', from: fid, to: f2, kind: '用户手动连的' })
+  check('2.7 用户连线：relate.add 成功', relAdd.ok === true && relAdd.relateResult && relAdd.relateResult.ok === true, JSON.stringify(relAdd.relateResult))
+  check('2.7 用户连线：关系出现在快照', relAdd.relations.edges.some((e) => e.kind === '用户手动连的' && e.source === fid && e.target === f2), JSON.stringify(relAdd.relations.edges.map((e) => e.kind)))
+  const relSame = await free.post({ action: 'relate.add', from: fid, to: fid, kind: 'x' })
+  check('2.7 用户连线：不允许自环', relSame.relateResult.ok === false && relSame.relateResult.reason === 'same', JSON.stringify(relSame.relateResult))
+  const relEmpty = await free.post({ action: 'relate.add', from: fid, to: f2, kind: '  ' })
+  check('2.7 用户连线：空关系名被拒', relEmpty.relateResult.ok === false && relEmpty.relateResult.reason === 'empty-kind', JSON.stringify(relEmpty.relateResult))
+  const relBad = await free.post({ action: 'relate.add', from: 'A-0000', to: f2, kind: 'x' })
+  check('2.7 用户连线：不存在的起点被拒', relBad.relateResult.ok === false && relBad.relateResult.reason === 'bad-from', JSON.stringify(relBad.relateResult))
+  const relRm = await free.post({ action: 'relate.remove', from: fid, to: f2, kind: '用户手动连的' })
+  check('2.7 用户连线：relate.remove 解除成功', relRm.relateResult.ok === true && relRm.relateResult.removed === 1, JSON.stringify(relRm.relateResult))
+  check('2.7 用户连线：解除后边消失', !relRm.relations.edges.some((e) => e.kind === '用户手动连的'), JSON.stringify(relRm.relations.edges.map((e) => e.kind)))
+  const relRm2 = await free.post({ action: 'relate.remove', from: fid, to: f2, kind: '用户手动连的' })
+  check('2.7 用户连线：重复解除返回未找到', relRm2.relateResult.ok === false && relRm2.relateResult.reason === 'not-found', JSON.stringify(relRm2.relateResult))
+  // 图不分方向：Agent 记在 f2→fid 上的关系，用户从 fid→f2 点解除也应能删掉
+  const relRmRev = await free.post({ action: 'relate.remove', from: fid, to: f2, kind: '喜欢的原因' })
+  check('2.7 用户连线：反向也能解除（图不分方向）', relRmRev.relateResult.ok === true && !relRmRev.relations.edges.some((e) => e.kind === '喜欢的原因'), JSON.stringify(relRmRev.relateResult))
+
+  // Y10 curve 可调 + 越界夹取
+  const crv = await rel.post({ action: 'curve', curve: { n: 2, m: 0.7, q: 0, base: -1 } })
+  check('2.6：curve 可调并夹取越界值', crv.memory.curve.n === 1 && crv.memory.curve.m === 0.7 && crv.memory.curve.q === 0.05 && crv.memory.curve.base === 0, JSON.stringify({ n: crv.memory.curve.n, m: crv.memory.curve.m, q: crv.memory.curve.q, b: crv.memory.curve.base }))
+
+  // Y11 旧库迁移（重要度 1–5 → ×2、高门槛 ×2、accessCount → refer）且幂等
+  reset()
+  writeFileSync(
+    STATE,
+    JSON.stringify({
+      version: 2,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      scope: 'global',
+      sessions: [],
+      persona: { seed: '', current: '', userRules: '', selfEdit: { persona: 'off', bias: 'off', eagerness: 'off' }, proposal: null, history: [] },
+      memory: {
+        eagerness: 'high',
+        highRule: { minImportance: 3, types: ['fact', 'preference'], maxPerTurn: 2 },
+        bias: { fact: 2, preference: 3, event: 1, agreement: 2, self: 1 },
+        notes: [
+          { id: 'A-2026-01-01-08-00-0001', type: 'preference', text: '旧尺度二分记忆', importance: 2, createdAt: new Date().toISOString(), lastUsedAt: null, accessCount: 3 },
+          { id: 'A-2026-01-01-08-00-0002', type: 'fact', text: '旧尺度五分记忆', importance: 5, createdAt: new Date().toISOString(), lastUsedAt: null, accessCount: 0 },
+        ],
+      },
+      limits: { maxNotes: 40, injectCount: 7, injectChars: 900 },
+    }),
+  )
+  const mig = boot()
+  const ms = await mig.post({ action: 'limits', limits: {} })
+  const m2 = ms.memory.notes.find((n) => n.text.includes('二分'))
+  const m5 = ms.memory.notes.find((n) => n.text.includes('五分'))
+  check('2.6 迁移：重要度 2 → 4 / 5 → 10', !!m2 && !!m5 && m2.importance === 4 && m5.importance === 10, JSON.stringify(ms.memory.notes.map((n) => n.importance)))
+  check('2.6 迁移：旧 accessCount → refer', m2.refer === 3 && m2.accessCount === 3, JSON.stringify({ r: m2.refer, a: m2.accessCount }))
+  check('2.6 迁移：high 门槛 3 → 6', ms.memory.highRule.minImportance === 6)
+  check('2.6 迁移：新字段有默认（relates 数组、无 seriesId）', Array.isArray(m2.relates) && !('seriesId' in m2))
+  const stateSaved = JSON.parse(readFileSync(STATE, 'utf8'))
+  check('2.6 迁移：importanceVersion=10 已落盘', stateSaved.importanceVersion === 10)
+  const mig2 = boot()
+  const ms2 = await mig2.post({ action: 'limits', limits: {} })
+  check('2.6 迁移：重启不二次翻倍（幂等）', ms2.memory.notes.find((n) => n.text.includes('二分')).importance === 4 && ms2.memory.highRule.minImportance === 6, JSON.stringify(ms2.memory.notes.map((n) => n.importance)))
+
+  // Y12 文件模式：新字段持久化 + 读回
+  reset()
+  const fp = boot()
+  await fp.note({ note: '文件模式的新记忆一号', type: 'fact', importance: 9 })
+  const fps = await fp.post({ action: 'limits', limits: {} })
+  const fid1 = fps.memory.notes[0].id
+  await fp.note({ note: '文件模式的新记忆二号，和一号有关', type: 'event', importance: 8, relates: [{ id: fid1, kind: 'systemic' }] })
+  const fsw = await fp.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const froot = libRootOf(fsw, fsw.folders[0].id)
+  const mdTxt = readdirSync(join(froot, 'notes'))
+    .filter((f) => f.endsWith('.md'))
+    .map((f) => readFileSync(join(froot, 'notes', f), 'utf8'))
+    .join('\n')
+  check('2.6 文件模式：新字段写进 .md（importance/relates；不再写 seriesId）', mdTxt.includes('importance: 9') && mdTxt.includes('relates:') && mdTxt.includes('systemic') && !mdTxt.includes('seriesId:'), mdTxt.slice(0, 200))
+  const fp2 = boot()
+  const fps2 = await fp2.post({ action: 'limits', limits: {} })
+  const n1r = fps2.memory.notes.find((n) => n.text.includes('一号'))
+  check('2.6 文件模式：重启后重要度/关联读回', !!n1r && n1r.importance === 9 && fps2.relations.edges.some((e) => e.kind === 'systemic'), JSON.stringify({ imp: n1r && n1r.importance, edges: fps2.relations.edges.map((e) => e.kind) }))
+  check('2.6 文件模式：重启后没有自动的类似/系列边（关系只认 Agent 标的）', fps2.relations.edges.every((e) => e.kind !== 'series' && e.kind !== 'similar'), JSON.stringify(fps2.relations.edges.map((e) => e.kind)))
+
+  // Y13 文件模式旧库迁移：旧 .md / 索引里的重要度（1–5）→ ×2 并写回；重启不翻倍
+  reset()
+  const fo = boot()
+  await fo.post({ action: 'add', note: '文件模式旧记忆', type: 'preference', importance: 5 })
+  const foSw = await fo.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const foRoot = libRootOf(foSw, foSw.folders[0].id)
+  const foFiles = readdirSync(join(foRoot, 'notes')).filter((f) => f.endsWith('.md'))
+  const foPath = join(foRoot, 'notes', foFiles[0])
+  const foId = foFiles[0].replace(/\.md$/, '')
+  // 改写成旧尺度：md importance: 2；索引 importance 2；state.json 去掉 importanceVersion、门槛写成旧尺度 3
+  writeFileSync(foPath, readFileSync(foPath, 'utf8').replace(/^importance: \d+$/m, 'importance: 2'))
+  const idxFile = join(foRoot, '.index', 'notes.jsonl')
+  const idxLines = readFileSync(idxFile, 'utf8').split('\n').filter(Boolean).map((l) => {
+    const e = JSON.parse(l)
+    if (e.id === foId) e.importance = 2
+    return JSON.stringify(e)
+  }).join('\n') + '\n'
+  writeFileSync(idxFile, idxLines)
+  const legacyState = JSON.parse(readFileSync(STATE, 'utf8'))
+  delete legacyState.importanceVersion
+  for (const s of Object.values(legacyState.souls)) if (s.memory && s.memory.highRule) s.memory.highRule.minImportance = 3
+  writeFileSync(STATE, JSON.stringify(legacyState))
+  const fo2 = boot()
+  const fo2s = await fo2.post({ action: 'limits', limits: {} })
+  const foN = fo2s.memory.notes.find((n) => n.text.includes('文件模式旧记忆'))
+  check('2.6 文件模式迁移：md 旧重要度 2 → 4', !!foN && foN.importance === 4, JSON.stringify({ imp: foN && foN.importance }))
+  check('2.6 文件模式迁移：高门槛 3 → 6', fo2s.memory.highRule.minImportance === 6)
+  const mdAfter = readFileSync(foPath, 'utf8')
+  check('2.6 文件模式迁移：新重要度已写回 .md', /^importance: 4$/m.test(mdAfter), mdAfter.split('\n').slice(0, 7).join(' | '))
+  const fo3 = boot()
+  const fo3s = await fo3.post({ action: 'limits', limits: {} })
+  check('2.6 文件模式迁移：重启不二次翻倍', fo3s.memory.notes.find((n) => n.text.includes('文件模式旧记忆')).importance === 4 && fo3s.memory.highRule.minImportance === 6, JSON.stringify(fo3s.memory.notes.map((n) => n.importance)))
+  reset()
+}
+
+// ---------- Z. v2.6.0 外显接口：/soul-grow/api/graph（右侧栏「记忆网络」面板的数据源）----------
+{
+  reset()
+  const zg = boot()
+  await zg.post({ action: 'add', note: '右栏面板测试：主人喜欢喝乌龙茶', type: 'preference', importance: 8 })
+  await zg.post({ action: 'add', note: '右栏面板测试：主人喜欢喝乌龙茶和普洱茶', type: 'fact', importance: 6 })
+  const gr = await zg.get('/soul-grow/api/graph')
+  check('2.6 graph：接口成功返回', gr.ok === true && Array.isArray(gr.notes) && Array.isArray(gr.edges), JSON.stringify({ ok: gr.ok, n: gr.notes && gr.notes.length }))
+  check('2.6 graph：带记忆数与灵魂名', gr.alive === 2 && typeof gr.soulName === 'string' && gr.soulName.length > 0, JSON.stringify({ alive: gr.alive, name: gr.soulName }))
+  check('2.6 graph：带中心「自己」的人格信息', !!gr.persona && typeof gr.persona.effective === 'string' && gr.persona.effective.length > 0 && typeof gr.persona.name === 'string', JSON.stringify({ hasPersona: !!gr.persona, len: gr.persona && gr.persona.effective && gr.persona.effective.length }))
+  check('2.6 graph：关系边没有自环（不同记忆才有关联）', (gr.edges || []).every((e) => e.source !== e.target))
+  const gn = gr.notes && gr.notes[0]
+  check('2.6 graph：节点含可视化字段', !!gn && ['id', 'type', 'importance', 'refer', 'relate', 'degree', 'score'].every((k) => k in gn), gn && Object.keys(gn).join(','))
+  check('2.6 graph：未标关系时没有边（不再自动连类似）', gr.edges.length === 0, JSON.stringify(gr.edges))
+  const gid = gr.notes.find((n) => n.text.includes('喜欢喝乌龙茶')).id
+  await zg.note({ note: '右栏面板测试：普洱茶要泡开', type: 'fact', importance: 6, relates: [{ id: gid, kind: '冲泡' }] })
+  const gr1b = await zg.get('/soul-grow/api/graph')
+  check('2.6 graph：Agent 自定关系名出现在 graph 接口', gr1b.edges.some((e) => e.kind === '冲泡') && gr1b.kinds.includes('冲泡') && gr1b.kinds.length === 1, JSON.stringify({ edges: gr1b.edges.map((e) => e.kind), kinds: gr1b.kinds }))
+  const gr2 = await zg.get('/soul-grow/api/graph?sessionId=session-not-exist')
+  check('2.6 graph：未知会话回退到当前激活灵魂', gr2.ok === true && gr2.alive === 3 && gr2.sessionId === 'session-not-exist', JSON.stringify({ alive: gr2.alive }))
+  // 会话绑定的灵魂：给该会话 ensure 一个灵魂后按 sessionId 查应命中它
+  const en = await zg.post({ action: 'soul.ensure', sessionId: 'session-zzz-graph', sessionTitle: '图谱测试' })
+  const zid = en.souls.find((s) => (s.sessions || []).includes('session-zzz-graph'))
+  check('2.6 graph：soul.ensure 绑定了新会话灵魂', !!zid, JSON.stringify(en.souls.map((s) => s.sessions)))
+  const gr3 = await zg.get('/soul-grow/api/graph?sessionId=session-zzz-graph')
+  check('2.6 graph：按 sessionId 返回对应灵魂的数据', gr3.ok === true && gr3.soulId === zid.id, JSON.stringify({ soulId: gr3.soulId, want: zid && zid.id }))
+  // YZ 时间感与变量：每轮提示词里带「现在 / 距上次说话多久 / 记忆的变量标签」，让记忆接上思考
+  reset()
+  const tm = boot()
+  await tm.note({ note: '主人喜欢喝乌龙茶', type: 'preference', importance: 7 })
+  const t1 = tm.text()
+  check('2.8：提示词含「时间感与变量」段', t1.includes('## 时间感与变量') && t1.includes('现在是 20'), '')
+  check('2.8：首次对话说明没有更早记录', t1.includes('没有更早的对话记录'), '')
+  check(
+    '2.8：注入记忆带变量标签（记于/上次提及/提及次数/重要度/类型）',
+    /\[记于 \d{4}-\d{2}-\d{2} · 上次提及 .+ · 提及 \d+ 次 · 重要 \d+\/10 · 偏好\]/.test(t1),
+    (t1.match(/- \[记于[^\n]*/) || [''])[0].slice(0, 90),
+  )
+  const t1b = tm.text()
+  check('2.8：同一段对话内再次组装 → 显示「刚刚」不刷成久别', t1b.includes('刚刚（同一段连续对话）'), '')
+  // 把「上次说话」改成 12 天前，重启加载 → 应算出约 12 天并提示注意这段空白
+  const raw1 = JSON.parse(readFileSync(STATE, 'utf8'))
+  const firstSoulId = Object.keys(raw1.souls)[0]
+  raw1.souls[firstSoulId].lastSeenAt = new Date(Date.now() - 12 * 86400000).toISOString()
+  writeFileSync(STATE, JSON.stringify(raw1))
+  const tm2 = boot()
+  const t2 = tm2.text()
+  check('2.8：久别重逢会算时间差（约 12 天）并提醒注意空白', /距上次和对方说话已经过去 1[12](\.\d)? 天/.test(t2) && t2.includes('这段空白本身就是变量'), (t2.match(/距上次和对方说话已经过去[^\n]*/) || [''])[0].slice(0, 80))
+  check('2.8：同一次重逢对话的后续步骤里，间隔提醒仍然保留', /距上次和对方说话已经过去 1[12](\.\d)? 天/.test(tm2.text()) && tm2.text().includes('这段空白本身就是变量'), (tm2.text().match(/距上次和对方说话已经过去[^\n]*/) || [''])[0].slice(0, 60))
+  check('2.8：提示词要求先抽变量/比变量再决定回答、应和、发问', t2.includes('先主动抽变量、比变量') && t2.includes('回答、应和还是发问'), '')
+  const rr = await tm2.tools.soul_recall.execute({}, {})
+  check('2.8：soul_recall 返回的记忆也带变量标签', Array.isArray(rr.notes) && rr.notes.some((x) => /^\[记于 \d{4}-\d{2}-\d{2} · 上次提及 .+ · 提及 \d+ 次 · 重要 \d+\/10 · 偏好\]/.test(x)), (rr.notes && rr.notes[0] || '').slice(0, 80))
+  const raw2 = JSON.parse(readFileSync(STATE, 'utf8'))
+  check('2.8：lastSeenAt 已写入 soul（供下次算间隔）', !!raw2.souls[firstSoulId].lastSeenAt, '')
+  // YZ2 关联思考：种子注入顺着关系链带出邻居 + 记忆链段 + soul_recall(keyword/memoryId)
+  reset()
+  const aso = boot()
+  await aso.note({ note: '主人喜欢喝乌龙茶', type: 'preference', importance: 8 })
+  const asnap = await aso.post({ action: 'limits', limits: {} })
+  const aid = asnap.memory.notes[0].id
+  await aso.note({ note: '乌龙茶要泡三分钟才不苦', type: 'fact', importance: 6, relates: [{ id: aid, kind: '喜欢的原因' }] })
+  await aso.post({ action: 'limits', limits: { injectCount: 1 } })
+  const at = aso.text()
+  check('2.9：注入里出现「顺着…的关系…联想到」的邻居', at.includes('顺着「主人喜欢喝乌龙茶」的关系「喜欢的原因」联想到') && at.includes('乌龙茶要泡三分钟才不苦'), '')
+  check('2.9：出现「记忆链（你自己之前连的联想关系）」段并列出关系线', at.includes('## 记忆链（你自己之前连的联想关系）') && at.includes('—[喜欢的原因]→'), (at.match(/—\[[^\n]*/) || [''])[0].slice(0, 80))
+  check('2.9：提示词要求关联思考（顺着关系线想因果/变化/矛盾）', at.includes('更重要的是关联思考') && at.includes('顺着关系线想到另一条'), '')
+  const ar = await aso.tools.soul_recall.execute({ memoryId: aid }, {})
+  check('2.9：soul_recall(memoryId) 返回中心记忆 + 带关系名的邻居', Array.isArray(ar.notes) && ar.notes.length === 2 && ar.notes.some((x) => x.includes('（关系：喜欢的原因）')) && ar.notes.some((x) => x.includes('（中心记忆）')), JSON.stringify(ar.notes && ar.notes.map((x) => x.slice(0, 40))))
+  const ak = await aso.tools.soul_recall.execute({ keyword: '泡三分钟' }, {})
+  check('2.9：soul_recall(keyword) 按关键词命中相关记忆', Array.isArray(ak.notes) && ak.notes.length === 1 && ak.notes[0].includes('乌龙茶要泡三分钟'), JSON.stringify(ak.notes && ak.notes.map((x) => x.slice(0, 40))))
+  const an = await aso.tools.soul_recall.execute({}, {})
+  check('2.9：soul_recall 默认也带联想邻居', an.notes.some((x) => x.includes('顺着「') && x.includes('喜欢的原因')), JSON.stringify(an.notes && an.notes.map((x) => x.slice(0, 40))))
+  const anf = await aso.tools.soul_recall.execute({ keyword: '不存在的词xyz' }, {})
+  check('2.9：soul_recall(keyword) 没找到时给出提示', anf.notes.length === 1 && anf.notes[0].includes('没有找到包含'), anf.notes && anf.notes[0])
+
+  // YZ3 回归：容量只算活着的记忆；2 小时间隔措辞；带 sessionId 的连线不篡改 activeSoulId；文件模式连线往返
+  reset()
+  const tr = boot()
+  await tr.post({ action: 'limits', limits: { maxNotes: 2 } })
+  await tr.note({ note: '容量测试一', type: 'fact', importance: 6 })
+  await tr.note({ note: '容量测试二', type: 'fact', importance: 6 })
+  let trs = await tr.post({ action: 'limits', limits: {} })
+  const delId = trs.memory.notes.find((n) => n.text.includes('容量测试一')).id
+  trs = await tr.post({ action: 'delete', id: delId })
+  await tr.note({ note: '容量测试三', type: 'fact', importance: 6 })
+  trs = await tr.post({ action: 'limits', limits: {} })
+  check('2.10：回收站条目不占容量（删除后仍能再记，不误淘汰正常记忆）', trs.alive === 2 && trs.deleted === 1, JSON.stringify({ alive: trs.alive, deleted: trs.deleted }))
+
+  reset()
+  const tg = boot()
+  await tg.note({ note: '两小时前的对话测试', type: 'fact', importance: 6 })
+  const rawG = JSON.parse(readFileSync(STATE, 'utf8'))
+  const sidG = rawG.activeSoulId
+  rawG.souls[sidG].lastSeenAt = new Date(Date.now() - 2 * 3600 * 1000).toISOString()
+  rawG.souls[sidG].lastGapMs = null
+  rawG.souls[sidG].lastGapFrom = null
+  writeFileSync(STATE, JSON.stringify(rawG))
+  const tg2 = boot()
+  const gt = tg2.text()
+  check('2.10：隔 2 小时 → 措辞是「接着之前的话头」而不是久别重逢', /距上次和对方说话已经过去 [12](\.\d)? 小时/.test(gt) && gt.includes('自然地接着之前的话头') && !gt.includes('久别重逢'), (gt.match(/距上次和对方说话已经过去[^\n]*/) || [''])[0].slice(0, 70))
+
+  reset()
+  const rs = boot()
+  await rs.note({ note: '灵魂甲的第一条记忆', type: 'fact', importance: 6 })
+  await rs.note({ note: '灵魂甲的第二条记忆', type: 'fact', importance: 6 })
+  let rss = await rs.post({ action: 'limits', limits: {} })
+  const soulAId = rss.activeSoulId
+  const rnotes = rss.memory.notes.slice()
+  const rid1 = rnotes.find((n) => n.text.includes('第一条')).id
+  const rid2 = rnotes.find((n) => n.text.includes('第二条')).id
+  await rs.post({ action: 'soul.ensure', sessionId: 'sess-rel', soulId: soulAId })
+  await rs.post({ action: 'soul.create', name: '乙' })
+  const rawB = JSON.parse(readFileSync(STATE, 'utf8'))
+  const soulBId = rawB.activeSoulId
+  await rs.note({ note: '乙的记忆', type: 'fact', importance: 6 })
+  const rr2 = await rs.post({ action: 'relate.add', from: rid1, to: rid2, kind: '一对', sessionId: 'sess-rel' })
+  const rawAfter2 = JSON.parse(readFileSync(STATE, 'utf8'))
+  check('2.10：带 sessionId 的连线成功后不篡改持久化的 activeSoulId', !!(rr2.relateResult && rr2.relateResult.ok === true) && rawAfter2.activeSoulId === soulBId, JSON.stringify({ after: rawAfter2.activeSoulId, expect: soulBId }))
+  const logText = existsSync(LOGS) ? readdirSync(LOGS).filter((f) => f.endsWith('.log')).map((f) => readFileSync(join(LOGS, f), 'utf8')).join('\n') : ''
+  check('2.10：纯文本日志把连线写成「记忆连线」而不是误标成存储模式', logText.includes('记忆连线') && !logText.includes('切回 JSON 模式'), '')
+
+  reset()
+  const ff = boot()
+  await ff.note({ note: '文件模式连线甲', type: 'preference', importance: 7 })
+  await ff.note({ note: '文件模式连线乙', type: 'fact', importance: 6 })
+  const ffs = await ff.post({ action: 'files.mode', kind: 'files', memoryDir: LIB })
+  const ffa = ffs.memory.notes.find((n) => n.text.includes('甲')).id
+  const ffb = ffs.memory.notes.find((n) => n.text.includes('乙')).id
+  const fra = await ff.post({ action: 'relate.add', from: ffa, to: ffb, kind: '冲泡' })
+  const ff2 = boot()
+  const ffs2 = await ff2.post({ action: 'limits', limits: {} })
+  check('2.10：文件模式下用户连线写进 .md，重启后关系边仍在', !!(fra.relateResult && fra.relateResult.ok === true) && ffs2.relations.edges.some((e) => e.kind === '冲泡' && e.source === ffa && e.target === ffb), JSON.stringify(ffs2.relations.edges))
+  const frm2 = await ff2.post({ action: 'relate.remove', from: ffb, to: ffa, kind: '冲泡' })
+  const ff3 = boot()
+  const ffs3 = await ff3.post({ action: 'limits', limits: {} })
+  check('2.10：文件模式下用户解除关系（反向也能删），重启后不复活', !!(frm2.relateResult && frm2.relateResult.ok === true) && !ffs3.relations.edges.some((e) => e.kind === '冲泡'), JSON.stringify(frm2.relateResult))
+  reset()
 }
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`)
